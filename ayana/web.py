@@ -1704,6 +1704,8 @@ class WebApp:
                 return _json({"ok": False, "error": code, "message": "当前模型配置尚未验证，请到设置中心完成运行时校验后再接入。"}, 503)
             if code in ("tui_start_failed", "tmux_not_installed", "tmux_unavailable", "tmux_runtime_not_started"):
                 return _json({"ok": False, "error": code, "message": "原生终端运行环境未就绪，请联系管理员检查 tmux 与 agent-runtime。"}, 503)
+            if code == "runtime_binding_changed":
+                return _json({"ok": False, "error": code, "message": "会话与原生运行的绑定已变化，请刷新页面后重新接入。任务和历史记录已保留。"}, 503)
             return self._agent_runtime_failure()
 
     async def api_agent_terminal_status(self, request: web.Request) -> web.Response:

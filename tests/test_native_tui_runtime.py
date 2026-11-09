@@ -22,6 +22,7 @@ from ayana.agent_tui import (  # noqa: E402
     AgentTuiManager,
     _local_id,
     _remote_id,
+    _same_path,
 )
 from ayana.mimo_runtime_config import runtime_paths, verified_runtime  # noqa: E402
 from ayana.mimo_serve import (  # noqa: E402
@@ -354,6 +355,92 @@ class AgentTuiManagerTests(unittest.TestCase):
         request = Mock()
         with self.assertRaises(Exception):
             asyncio.run(self.manager.websocket(request, "sess_aaaaaaaaaaaa", username="u", authorize=lambda: False))
+
+
+class PathIdentityTests(unittest.TestCase):
+    """Runtime identity survives symlink spellings of the same directory."""
+
+    def test_same_path_normalizes_dotted_segments(self):
+        base = Path(tempfile.gettempdir())
+        self.assertTrue(_same_path(str(base / "a" / ".." / "a"), str(base / "a")))
+        self.assertTrue(_same_path(str(base), str(base) + os.sep))
+        self.assertFalse(_same_path("", "/tmp"))
+        self.assertFalse(_same_path(None, "/tmp"))
+        self.assertFalse(_same_path("/tmp/a", "/tmp/b"))
+
+    def test_same_path_accepts_symlink_alias(self):
+        if os.name != "posix":
+            self.skipTest("symlink creation")
+        import contextlib
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        real = Path(tmp.name) / "real"
+        real.mkdir()
+        link = Path(tmp.name) / "alias"
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink unavailable")
+        self.assertTrue(_same_path(str(link / "work"), str(real / "work")))
+
+    def test_engine_signature_accepts_symlinked_runtime_paths(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        real = root / "data"
+        (real / "agent-workspace").mkdir(parents=True)
+        alias = root / "link"
+        if os.name == "posix":
+            try:
+                alias.symlink_to(real, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                alias = real
+        else:
+            alias = real
+        # Spell the attestation side differently from the manager side.
+        att_home = str(alias) + os.sep
+        att_workdir = str(alias / "agent-workspace") + os.sep
+        attestation = root / "attestation.json"
+        attestation.write_text(json.dumps({
+            "version": 1, "config_digest": "d", "home": att_home,
+            "workdir": att_workdir, "owner_pid": 1, "owner_start": "x",
+        }), encoding="utf-8")
+        self.assertNotEqual(att_workdir, str(real / "agent-workspace"))
+        manager = AgentTuiManager(
+            None,
+            serve_client_factory=lambda: None,
+            workdir=str(real / "agent-workspace"),
+            home=str(real),
+            state_dir=str(root / "tui"),
+            proxy_port=0,
+            runtime_resolver=lambda: {"config": {}, "runtime_attestation_path": str(attestation)},
+        )
+        with patch("ayana.agent_tui._identity", return_value="x"):
+            signature = manager.engine_signature()
+        self.assertEqual(signature["config_digest"], "d")
+
+    def test_engine_signature_rejects_different_workdir(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        attestation = root / "attestation.json"
+        attestation.write_text(json.dumps({
+            "version": 1, "config_digest": "d", "home": str(root),
+            "workdir": str(root / "elsewhere"), "owner_pid": 1, "owner_start": "x",
+        }), encoding="utf-8")
+        manager = AgentTuiManager(
+            None,
+            serve_client_factory=lambda: None,
+            workdir=str(root / "work"),
+            home=str(root),
+            state_dir=str(root / "tui"),
+            proxy_port=0,
+            runtime_resolver=lambda: {"config": {}, "runtime_attestation_path": str(attestation)},
+        )
+        with patch("ayana.agent_tui._identity", return_value="x"):
+            with self.assertRaises(AgentTuiError) as ctx:
+                manager.engine_signature()
+        self.assertEqual(ctx.exception.code, "runtime_binding_changed")
 
 
 class RuntimePathsTests(unittest.TestCase):

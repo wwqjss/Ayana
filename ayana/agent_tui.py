@@ -75,6 +75,17 @@ def _identity(pid: int) -> str:
         return ""
 
 
+def _same_path(left: Any, right: Any) -> bool:
+    # Config may name a directory through a symlink while managers store its
+    # resolved form; runtime identity must survive both spellings.
+    if not left or not right:
+        return False
+    try:
+        return Path(str(left)).resolve() == Path(str(right)).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return str(left) == str(right)
+
+
 def _read_private(path: Path) -> dict:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
         raise AgentTuiError("unsafe_runtime_file")
@@ -197,7 +208,7 @@ class AgentTuiManager:
             return {"fixture_endpoint":self.serve_client_factory().base_url}
         data=_read_private(Path(path))
         if (not data.get("owner_start") or _identity(data.get("owner_pid",0))!=data["owner_start"]
-                or data.get("home")!=self.home or data.get("workdir")!=self.workdir):
+                or not _same_path(data.get("home"), self.home) or not _same_path(data.get("workdir"), self.workdir)):
             raise AgentTuiError("runtime_binding_changed")
         return {key:data.get(key) for key in ("owner_pid","owner_start","config_digest")}
 
@@ -357,7 +368,8 @@ class AgentTuiManager:
             engine_pid = attestation.get("owner_pid")
             engine_start = attestation.get("owner_start")
             if (type(engine_pid) is not int or not engine_start or _identity(engine_pid) != engine_start
-                    or attestation.get("workdir") != self.workdir or attestation.get("home") != self.home):
+                    or not _same_path(attestation.get("workdir"), self.workdir)
+                    or not _same_path(attestation.get("home"), self.home)):
                 raise AgentTuiError("runtime_binding_changed")
             client = self.serve_client_factory()
             client._admit()
