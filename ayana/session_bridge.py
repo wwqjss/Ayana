@@ -27,6 +27,31 @@ from .duty_session import DutySessionManager
 from .agent_work_scope import WorkScopeError
 
 
+def verified_rollback(row: Any) -> bool:
+    """Machine evidence that a failed write verifiably never took effect.
+
+    Only executor-written reconciliation facts count; raw command output in
+    `result` is never trusted because a remote host could print forged JSON.
+    """
+    raw = ""
+    keys = list(row.keys()) if hasattr(row, "keys") else []
+    if "reconciliation_json" in keys:
+        raw = row["reconciliation_json"] or ""
+    try:
+        observation = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(observation, dict):
+        return False
+    evidence = observation.get("evidence")
+    if not isinstance(evidence, dict):
+        return False
+    return (evidence.get("transaction_rolled_back") is True
+            and evidence.get("files_restored") is True
+            and evidence.get("rollback_reload_ok") is True
+            and not evidence.get("rollback_errors"))
+
+
 class SessionBridge:
     """薄桥：映射、复用、幂等。无调度、无决策。"""
 
@@ -635,7 +660,7 @@ class SessionBridge:
                 "status": "unknown",
                 "reason": "lease_expired",
             }
-        if st == "failed" and not retry_safe:
+        if st == "failed" and not retry_safe and not verified_rollback(row):
             return {
                 "ok": False,
                 "claimed": False,
@@ -789,7 +814,7 @@ class SessionBridge:
         channel: str = "web",
         evidence_note: str = "",
     ) -> dict[str, Any]:
-        """人工核销 unknown 写结果。
+        """人工核销 unknown / failed 写结果。
 
         outcome: executed | not_executed | still_unknown
         不伪造原始执行结果（result 原文保留）；核销进入 audit + timeline。
@@ -804,7 +829,7 @@ class SessionBridge:
         if not row:
             return {"ok": False, "error": "not_found", "action_key": action_key}
         st = (row["status"] if "status" in row.keys() else "") or ""
-        if st != "unknown":
+        if st not in ("unknown", "failed"):
             return {"ok": False, "error": "bad_state", "status": st, "action_key": action_key}
         t = now()
         original = (row["result"] if "result" in row.keys() else "") or ""
@@ -820,7 +845,7 @@ class SessionBridge:
             with self.db.tx() as conn:
                 conn.execute(
                     "UPDATE session_write_ops SET adjudication='still_unknown', adjudicated_at=?,"
-                    " adjudication_reason=? WHERE incident_id=? AND action_key=? AND status='unknown'",
+                    " adjudication_reason=? WHERE incident_id=? AND action_key=? AND status IN ('unknown','failed')",
                     (t, (reason or "still_unknown")[:200], incident_id, action_key),
                 )
         else:
@@ -829,7 +854,7 @@ class SessionBridge:
                 conn.execute(
                     "UPDATE session_write_ops SET status=?, adjudication=?, adjudicated_at=?,"
                     " adjudication_reason=?, lease_expires_at=0"
-                    " WHERE incident_id=? AND action_key=? AND status='unknown'",
+                    " WHERE incident_id=? AND action_key=? AND status IN ('unknown','failed')",
                     (status, outcome, t, (reason or outcome)[:200], incident_id, action_key),
                 )
         try:
@@ -858,16 +883,16 @@ class SessionBridge:
         return {
             "ok": True,
             "action_key": action_key,
-            "status": "unknown" if outcome == "still_unknown" else ("done" if outcome == "executed" else "released"),
+            "status": st if outcome == "still_unknown" else ("done" if outcome == "executed" else "released"),
             "adjudication": outcome,
         }
 
     def list_pending_write_results(self, session_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
-        """本会话待核销的写结果（claimed/unknown），供执行与验证面板人工核销。"""
+        """本会话待核销的写结果（claimed/unknown/failed），供执行与验证面板人工核销。"""
         rows = self.db.query(
             "SELECT id, incident_id, session_id, action_key, status, result, target, params_hash,"
             " claimed_by, created_at, updated_at, adjudication, operation_json, reconciliation_json FROM session_write_ops"
-            " WHERE session_id=? AND status IN ('claimed','unknown') ORDER BY created_at DESC LIMIT ?",
+            " WHERE session_id=? AND status IN ('claimed','unknown','failed') ORDER BY created_at DESC LIMIT ?",
             (session_id, int(limit)),
         )
         results = []
@@ -883,9 +908,12 @@ class SessionBridge:
             except (TypeError, ValueError):
                 operation, observation = {}, {}
             item["tool"] = operation.get("tool") or ("host.exec" if ":exec_shell:" in item["action_key"] else "")
-            item["reconciliation"] = observation if item["status"] == "unknown" else {}
+            item["reconciliation"] = observation if item["status"] in ("unknown", "failed") else {}
+            item["retry_released"] = item["status"] == "failed" and verified_rollback(row)
             if item["status"] == "unknown" and not observation:
                 item["reconciliation"] = {"status": "unsupported", "message": "原始执行凭据不足，系统暂时无法可靠确认结果；相关变更已暂缓，无需猜测执行结果。"}
+            if item["status"] == "failed" and not observation:
+                item["reconciliation"] = {"status": "failed", "message": "执行已确认失败；如需同参数重试，请先人工核销确认。"}
             results.append(item)
         return results
 

@@ -186,14 +186,14 @@
     const writes = detail.pending_write_results || [];
     const pending = writes.find((item) => item.reconciliation && ["checking", "pending"].includes(item.reconciliation.status)) || writes[0];
     const fact = pending && pending.reconciliation || {};
-    const status = fact.status || (pending && pending.status === "claimed" ? "executing" : "unsupported");
-    const labels = { executing: "正在等待执行结果", checking: "正在自动确认结果", pending: "等待自动确认结果", blocked: "自动确认暂受阻", unsupported: "结果尚未确认" };
+    const status = fact.status || (pending && pending.status === "claimed" ? "executing" : pending && pending.status === "failed" ? "failed" : "unsupported");
+    const labels = { executing: "正在等待执行结果", checking: "正在自动确认结果", pending: "等待自动确认结果", blocked: "自动确认暂受阻", failed: "执行失败，待人工核销", resolved: "已核实变更未生效", unsupported: "结果尚未确认" };
     return { label: labels[status] || "结果尚未确认", message: fact.message || (status === "executing" ? "变更已派发，正在等待执行端返回结果。" : pending ? writeReason(pending) : "任务尚未返回可靠结果。"), status, next_check_at: fact.next_check_at };
   }
   function appendPendingResult(root, item) {
     const check = item.reconciliation || {};
-    const status = check.status || (item.status === "claimed" ? "executing" : "unsupported");
-    const labels = { executing: "正在等待执行结果", checking: "正在自动确认结果", pending: "等待自动确认结果", blocked: "自动确认暂受阻", unsupported: "结果尚未确认" };
+    const status = check.status || (item.status === "claimed" ? "executing" : item.status === "failed" ? "failed" : "unsupported");
+    const labels = { executing: "正在等待执行结果", checking: "正在自动确认结果", pending: "等待自动确认结果", blocked: "自动确认暂受阻", failed: "执行失败，待人工核销", resolved: "已核实变更未生效", unsupported: "结果尚未确认" };
     const namedTool = item.tool && toolLabel(item.tool);
     const operation = item.operation_label || (namedTool && namedTool !== item.tool ? namedTool : "变更操作");
     const row = el("div", { class: "aw-pend-card" }, [
@@ -201,7 +201,7 @@
       el("div", { class: "aw-pend-state", text: labels[status] || "结果尚未确认" }),
       el("div", { class: "aw-fact-result", text: check.message || (status === "executing" ? "变更已派发，正在等待执行端返回结果。" : writeReason(item)) }),
       el("div", { class: "aw-pend-meta", text: [fmtTime(item.created_at), check.checked_at ? "最近确认：" + fmtTime(check.checked_at) : "", check.next_check_at ? "下次自动确认：" + fmtTime(check.next_check_at) : ""].filter(Boolean).join(" · ") }),
-      el("div", { class: "aw-pend-next", text: ["checking", "pending", "executing"].includes(status) ? "系统会根据实际结果更新状态，无需选择是否已执行。" : "为避免重复变更，相关写入暂缓。无需猜测执行结果。" }),
+      el("div", { class: "aw-pend-next", text: ["checking", "pending", "executing"].includes(status) ? "系统会根据实际结果更新状态，无需选择是否已执行。" : item.retry_released ? "系统已核实本次变更未生效，同参数重试已放行。" : "为避免重复变更，相关写入暂缓。无需猜测执行结果。" }),
     ]);
     const details = el("details", { class: "aw-pend-details" }, [
       el("summary", { text: "技术详情与人工处理" }),

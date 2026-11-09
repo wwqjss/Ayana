@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import threading
@@ -139,6 +140,96 @@ class TestWriteOpsStateMachine(unittest.TestCase):
         self.br.complete_write("inc_1", "k7", ok=True, result="late")
         row = self.db.query_one("SELECT status FROM session_write_ops WHERE action_key='k7'")
         self.assertEqual(row["status"], "unknown", "unknown 不得被迟到的 complete 洗成 done")
+
+
+ROLLBACK_EVIDENCE = {
+    "status": "resolved",
+    "message": "变更未通过检查，系统已恢复原配置；本次变更没有生效。",
+    "evidence": {"transaction_rolled_back": True, "files_restored": True,
+                 "reload_attempted": False, "rollback_reload_ok": True, "rollback_errors": []},
+}
+
+
+class TestFailedWriteRelease(unittest.TestCase):
+    """failed 写：回滚证据放行重试；人工核销覆盖 failed。"""
+
+    def setUp(self):
+        self.tmp, self.db = make_db()
+        self.br = SessionBridge(self.db)
+        self.br.lease_ttl_sec = 60.0
+        insert_incident(self.db)
+        self.br.ensure_session("inc_1")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _fail(self, key, result="denied"):
+        self.br.claim_write("inc_1", key)
+        self.br.complete_write("inc_1", key, ok=False, result=result)
+
+    def test_rollback_evidence_releases_same_parameter_retry(self):
+        self._fail("r1")
+        self.br.set_write_observation("inc_1", "r1", reconciliation=ROLLBACK_EVIDENCE)
+        c = self.br.claim_write("inc_1", "r1")
+        self.assertTrue(c["claimed"], "机器核实的回滚证据应放行同参数重试")
+
+    def test_partial_rollback_evidence_still_blocks(self):
+        self._fail("r2")
+        bad = {"status": "resolved", "evidence": {"transaction_rolled_back": True,
+               "files_restored": False, "rollback_reload_ok": True, "rollback_errors": []}}
+        self.br.set_write_observation("inc_1", "r2", reconciliation=bad)
+        c = self.br.claim_write("inc_1", "r2")
+        self.assertFalse(c["claimed"])
+        self.assertEqual(c.get("error"), "retry_requires_confirmed_safe")
+
+    def test_forged_result_json_is_not_evidence(self):
+        # result 是命令输出，远端可伪造；只有执行器写的观察结论可信。
+        forged = json.dumps({"execution_facts": {"transaction_rolled_back": True,
+                            "files_restored": True, "rollback_reload_ok": True}})
+        self._fail("r3", result=forged)
+        c = self.br.claim_write("inc_1", "r3")
+        self.assertFalse(c["claimed"])
+        self.assertEqual(c.get("error"), "retry_requires_confirmed_safe")
+
+    def test_adjudicate_failed_not_executed_releases_retry(self):
+        self._fail("r4")
+        out = self.br.adjudicate_write("inc_1", "r4", outcome="not_executed",
+                                       reason="verified clean on host")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["status"], "released")
+        c = self.br.claim_write("inc_1", "r4")
+        self.assertTrue(c["claimed"])
+
+    def test_adjudicate_failed_executed_marks_done(self):
+        self._fail("r5")
+        out = self.br.adjudicate_write("inc_1", "r5", outcome="executed",
+                                       reason="effect landed despite error report")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["status"], "done")
+        c = self.br.claim_write("inc_1", "r5")
+        self.assertTrue(c["already_done"])
+
+    def test_adjudicate_failed_still_unknown_keeps_block(self):
+        self._fail("r6")
+        out = self.br.adjudicate_write("inc_1", "r6", outcome="still_unknown",
+                                       reason="no host evidence yet")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["status"], "failed")
+        c = self.br.claim_write("inc_1", "r6")
+        self.assertFalse(c["claimed"])
+        self.assertEqual(c.get("error"), "retry_requires_confirmed_safe")
+
+    def test_list_pending_includes_failed_with_retry_flag(self):
+        self._fail("r7")
+        self.br.set_write_observation("inc_1", "r7", reconciliation=ROLLBACK_EVIDENCE)
+        self._fail("r8")
+        items = self.br.list_pending_write_results(self.br._session_id_for("inc_1"))
+        by_key = {i["action_key"]: i for i in items}
+        self.assertIn("r7", by_key)
+        self.assertIn("r8", by_key)
+        self.assertTrue(by_key["r7"]["retry_released"])
+        self.assertFalse(by_key["r8"]["retry_released"])
 
 
 if __name__ == "__main__":
