@@ -1040,7 +1040,7 @@
       if (!state.active || state.mount !== mount) return;
       const selected = state.sessions.find((item) => item.id === state.currentId);
       const next = selected || state.sessions.find((item) => item.status === "open" && item.origin === "auto") || state.sessions[0];
-      if (!next) { notice(interactive() ? "选择或新建会话后，点击「连接会话」进入 MiMoCode。" : "轻量 Agent 在后台等待告警，无需新建或连接会话。"); renderHeader(); if (!interactive()) renderTerminalIdle(); }
+      if (!next) { notice(interactive() ? "选择左侧已有会话，或点击「新建会话」创建任务。" : "轻量 Agent 在后台等待告警，无需新建或连接会话。"); renderHeader(); if (!interactive()) renderTerminalIdle(); }
       else if (state.currentId !== next.id || !term.sessionId) await selectSession(next.id);
       else await loadDetail(next.id);
       if (state.active && state.mount === mount) startPoll();

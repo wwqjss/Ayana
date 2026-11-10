@@ -18,6 +18,21 @@ function on(id, ev, fn) {
   if (n) n.addEventListener(ev, fn);
   return n;
 }
+/** 视觉省略：超长文本加 …，完整内容放 title / 展开层（不丢数据） */
+function ellipsize(s, n) {
+  s = String(s ?? "");
+  return s.length > n ? s.slice(0, n) + "…" : s;
+}
+/** 统一空态：图标 + 标题 + 引导语（可选操作） */
+function emptyState(title, hint, action) {
+  const card = el("div", { class: "empty-state card" }, [
+    el("div", { class: "empty-icon", "aria-hidden": "true", text: "◎" }),
+    el("div", { class: "empty-title", text: title }),
+  ]);
+  if (hint) card.appendChild(el("div", { class: "empty-hint", text: hint }));
+  if (action) card.appendChild(action);
+  return card;
+}
 
 /** 极简 Markdown 渲染（标题/列表/粗体/行内代码/代码块/段落），带标题 id 供 TOC 锚点 */
 function renderMarkdown(md) {
@@ -723,7 +738,7 @@ function currentTabFromHash() {
   const h = (location.hash || "").replace(/^#/, "");
   const assetM = h.match(/^assets\/(.+)$/);
   if (assetM) return { tab: "overview", focus: assetM[1], assetView: true };
-  const m = h.match(/^(overview|incidents|monitor|agent|checks|promconfig|messages|connections|notify|knowledge|permissions|audit)(?:\/(.+))?$/);
+  const m = h.match(/^(overview|incidents|monitor|agent|checks|promconfig|messages|connections|notify|knowledge|permissions|audit|settings)(?:\/(.+))?$/);
   if (m && m[1] === "permissions") return { tab: "agent", focus: "settings", assetView: false };
   if (m && m[1] === "notify" && m[2] === "nodewatch") return { tab: "connections", focus: "nodewatch", assetView: false };
   return m ? { tab: m[1], focus: m[2] || "", assetView: false } : { tab: "overview", focus: "", assetView: false };
@@ -757,8 +772,11 @@ function activateTab(tab, focus, assetView) {
     tab = "monitor";
     queueMicrotask(() => setMonitorSub("checks"));
   }
-  const valid = ["overview", "incidents", "monitor", "agent", "connections", "notify", "knowledge", "audit"];
+  const valid = ["overview", "incidents", "monitor", "agent", "connections", "notify", "knowledge", "audit", "settings"];
   if (!valid.includes(tab)) tab = "overview";
+  if (tab === "settings" && state.tab !== "settings" && typeof settingsState !== "undefined") {
+    settingsState.returnTab = state.tab;
+  }
   if (tab !== "agent" && typeof window.suspendAgentWorkbench === "function") window.suspendAgentWorkbench();
   state.tab = tab;
   state.focus = focus || "";
@@ -769,6 +787,12 @@ function activateTab(tab, focus, assetView) {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
   const panel = $("tab-" + tab);
   if (panel) panel.classList.remove("hidden");
+  const crumbNames = {
+    overview: "系统总览", agent: "Agent 工作台", incidents: "事件", monitor: "资源",
+    connections: "连接", notify: "通知", knowledge: "知识库", audit: "审计", settings: "设置",
+  };
+  const crumb = $("page-crumb");
+  if (crumb) crumb.textContent = crumbNames[tab] || tab;
   if (tab === "connections") setConnectionsSub(focus === "nodewatch" ? "nodewatch" : "hosts", false);
   if (tab === "notify") { setNotifySub(focus === "outbox" ? "outbox" : "messages"); state.focus = state.notifySub; }
   setTabHash(tab, state.focus, state.assetView);
@@ -874,8 +898,51 @@ document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (btn.dataset.tab === "monitor") setMonitorSub("metrics");
     activateTab(btn.dataset.tab, "");
+    const sb = $("sidebar");
+    if (sb && window.matchMedia("(max-width: 819px)").matches) closeSidebarDrawer();
   });
 });
+
+/* ── 侧栏：折叠记忆 + 移动端抽屉 ── */
+function applySidebarCollapsed(collapsed) {
+  const sb = $("sidebar");
+  if (!sb) return;
+  sb.classList.toggle("collapsed", collapsed);
+  const toggle = $("sidebar-toggle");
+  if (toggle) {
+    toggle.setAttribute("aria-label", collapsed ? "展开侧栏" : "折叠侧栏");
+    toggle.title = collapsed ? "展开侧栏" : "折叠侧栏";
+    const path = toggle.querySelector("path");
+    if (path) path.setAttribute("d", collapsed ? "M10 6l6 6-6 6" : "M15 6l-6 6 6 6");
+  }
+  try { localStorage.setItem("ayana.sidebar.collapsed", collapsed ? "1" : "0"); } catch (_) {}
+}
+function closeSidebarDrawer() {
+  $("sidebar")?.classList.remove("drawer-open");
+  const scrim = $("sidebar-scrim");
+  if (scrim) { scrim.classList.remove("visible"); scrim.hidden = true; }
+}
+on("sidebar-toggle", "click", () => {
+  const sb = $("sidebar");
+  if (sb) applySidebarCollapsed(!sb.classList.contains("collapsed"));
+});
+on("sidebar-drawer-toggle", "click", () => {
+  const sb = $("sidebar"), scrim = $("sidebar-scrim");
+  if (!sb) return;
+  sb.classList.add("drawer-open");
+  if (scrim) { scrim.hidden = false; scrim.classList.add("visible"); }
+});
+on("sidebar-scrim", "click", closeSidebarDrawer);
+on("top-settings-btn", "click", () => { if (typeof openSettings === "function") openSettings("model"); });
+(function initSidebar() {
+  let saved = null;
+  try { saved = localStorage.getItem("ayana.sidebar.collapsed"); } catch (_) {}
+  const narrow = window.matchMedia("(max-width: 1279px)").matches;
+  applySidebarCollapsed(saved === "1" || (saved === null && narrow));
+  window.addEventListener("resize", () => {
+    if (!window.matchMedia("(max-width: 819px)").matches) closeSidebarDrawer();
+  });
+})();
 
 window.addEventListener("hashchange", () => {
   const { tab, focus, assetView } = currentTabFromHash();
@@ -968,6 +1035,9 @@ async function refreshTab() {
   }
   if (state.tab === "knowledge") await renderKnowledge();
   if (state.tab === "audit") await renderAudit();
+  if (state.tab === "settings" && typeof window.enterSettingsTab === "function") {
+    await window.enterSettingsTab(state.focus || "");
+  }
 }
 
 function syncChecksAsset() {
@@ -1082,115 +1152,199 @@ function buildIncIndex(openIncs) {
   return idx;
 }
 
+/** 总览 — 运维指挥中心：状态 → 待办 → Agent 活动 → MAGI / 基础设施 */
 async function renderOverview() {
   if (state._overviewLoading) return;
   state._overviewLoading = true;
   try {
-    const res = await api("/api/overview");
+    const [res, sessRes] = await Promise.all([
+      api("/api/overview"),
+      api("/api/agent/sessions?limit=5").catch(() => ({ ok: false })),
+    ]);
     if (!res.ok) return;
-    const g = $("overview-grid");
-    g.innerHTML = "";
-    g.style.display = "block";
-    $("quiet-banner").classList.toggle("hidden", !res.quiet);
-    $("human-banner").classList.toggle("hidden", !(res.need_human || []).length);
-    $("human-banner").onclick = () => activateTab("incidents", "");
-
-    // 系统健康度（唯一分数 + MAGI 分项拆解）
+    const root = $("overview-root") || $("overview-grid");
+    root.innerHTML = "";
     const hr = res.health_ratio || {};
-    g.appendChild(buildHealthRatioCard(hr));
-
-    // 需人工列表
-    if ((res.need_human || []).length) {
-      const list = el("div", { class: "card", style: "margin-bottom:16px" });
-      list.appendChild(el("h2", { text: "需要人工处理" }));
-      res.need_human.forEach((i) => {
-        const row = el("div", {
-          style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer",
-          onclick: () => openIncidentDetail(i.id),
-        }, [
-          el("div", {}, [
-            el("div", { text: zh(i.title || ""), style: "font-size:14px" }),
-            el("div", { class: "muted small", text: `${i.id} · ${zh(i.need_human_reason || "")}` }),
-          ]),
-          el("button", { class: "btn small", text: "查看" }),
-        ]);
-        list.appendChild(row);
-      });
-      g.appendChild(list);
-    }
-
-    // 紧凑统计条
-    const stats = el("div", {
-      style: "display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap",
-    });
-    const mkStat = (label, value, cls) => {
-      return el("div", {
-        style: "flex:1;min-width:120px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;display:flex;align-items:center;gap:10px",
-      }, [
-        el("span", { class: `badge ${cls}`, text: value, style: "font-size:18px;min-width:32px;text-align:center" }),
-        el("span", { text: label, style: "font-size:13px;color:var(--dim)" }),
-      ]);
-    };
-    const openN = (res.open_incidents || []).length;
-    const humanN = (res.need_human || []).length;
-    const pending = res.pending_actions || 0;
+    const openIncs = res.open_incidents || [];
+    const needHuman = res.need_human || [];
+    const openN = openIncs.length;
+    const humanN = needHuman.length;
+    const pendingN = (res.pending_actions || 0) + (res.unknown_actions || 0);
     const src = res.sources || {};
     const promBad = src.prometheus_unhealthy || 0;
-    stats.appendChild(mkStat("活动事件", String(openN), openN ? "warn" : "ok"));
-    stats.appendChild(mkStat("需人工", String(humanN), humanN ? "bad" : "ok"));
-    stats.appendChild(mkStat("待批准/执行", String(pending), pending ? "warn" : "ok"));
-    stats.appendChild(mkStat("Prom 异常目标", String(promBad), promBad ? "bad" : "ok"));
+    const sessions = (sessRes && sessRes.ok && (sessRes.sessions || [])) || [];
     const businessTotals = (res.assets || []).reduce((sum, asset) => {
       const business = asset.business_summary || {};
       ["total", "healthy", "unknown", "failed"].forEach((key) => { sum[key] += Number(business[key]) || 0; });
       return sum;
     }, { total: 0, healthy: 0, unknown: 0, failed: 0 });
-    if (businessTotals.total) stats.appendChild(mkStat("业务检查", String(businessTotals.total), businessTotals.failed ? "bad" : businessTotals.unknown ? "warn" : "ok"));
-    g.appendChild(stats);
-
-    // 节点守望状态卡
-    g.appendChild(buildNodeWatchCard(res.node_watch));
-
-    // 只列异常主机摘要（正常主机进「资源」）
-    const openIncs = res.open_incidents || [];
     const badHosts = (res.assets || []).filter((a) => {
       const st = (a.health && a.health.state) || "";
       const ds = (a.health_dot && a.health_dot.state) || "";
       return st === "unhealthy" || st === "degraded" || st === "stale"
         || ds === "bad" || ds === "warn" || ds === "collect_error";
     });
-    const hostCard = el("div", { class: "card" });
-    hostCard.appendChild(el("h2", { text: "需要关注的主机" }));
-    if (businessTotals.total) hostCard.appendChild(el("p", { class: "muted small", text:
-      `业务检查：${businessTotals.healthy} 项正常，${businessTotals.failed} 项异常，${businessTotals.unknown} 项尚未确定。完整结果可在「资源」查看。`,
-    }));
-    if (!badHosts.length) {
-      hostCard.appendChild(el("p", {
-        class: "muted small",
-        text: "当前没有异常主机。完整监控与指标请到「资源」。",
-      }));
+
+    /* 状态胶囊：正常 / 存在异常 / 需人工介入 / 暂无数据 */
+    const hasData = (hr.total || 0) > 0 || openN > 0 || (res.assets || []).length > 0;
+    let pill = { text: "运行正常", cls: "ok" };
+    if (!hasData) pill = { text: "暂无数据", cls: "dim" };
+    else if (humanN) pill = { text: "需人工介入", cls: "bad" };
+    else if (openN || badHosts.length || promBad) pill = { text: "存在异常", cls: "warn" };
+    else if ((hr.total || 0) === 0) pill = { text: "暂无数据", cls: "dim" };
+
+    const head = el("div", { class: "ov-head" }, [
+      el("div", {}, [
+        el("h1", { text: "系统总览" }),
+        el("div", { class: "ov-sub", text: "基础设施与自治运维状态" }),
+      ]),
+      el("span", { class: "status-pill " + pill.cls, text: pill.text }),
+    ]);
+    root.appendChild(head);
+
+    /* 指标条：系统健康 / 活跃事件 / 待处理 / Agent */
+    const agentRunning = sessions.some((s) => {
+      const rs = String(s.remote_status || s.status || "");
+      return rs === "running" || rs === "active" || rs === "busy";
+    });
+    let agentVal = { text: "未接入", cls: "dim" };
+    if (sessions.length) agentVal = { text: "就绪", cls: "ok" };
+    if (agentRunning) agentVal = { text: "执行中", cls: "warn" };
+    if (humanN) agentVal = { text: "需人工", cls: "bad" };
+    const tile = (label, value, cls) => el("div", { class: "ov-tile" }, [
+      el("div", { class: "ov-tile-label", text: label }),
+      el("div", { class: "ov-tile-value " + cls, text: value }),
+    ]);
+    const tiles = el("div", { class: "ov-tiles" }, [
+      tile("系统健康", hr.total ? String(hr.label ?? "—") : "—", hr.total ? (hr.color === "bad" ? "bad" : hr.color === "warn" ? "warn" : hr.color === "ok" ? "ok" : "") : "dim"),
+      tile("活跃事件", String(openN), openN ? "warn" : ""),
+      tile("待处理", String(humanN + pendingN), (humanN + pendingN) ? "bad" : ""),
+      el("div", { class: "ov-tile" }, [
+        el("div", { class: "ov-tile-label", text: "Agent" }),
+        el("div", { class: "ov-tile-value " + agentVal.cls, text: agentVal.text }),
+      ]),
+    ]);
+    root.appendChild(tiles);
+
+    /* 需要关注：人工待办 + 异常主机（异常优先） */
+    const attention = el("div", { class: "ov-card" });
+    const attHead = el("div", { class: "ov-card-head" }, [el("h2", { text: "需要关注" })]);
+    const attN = humanN + badHosts.length;
+    if (attN) attHead.appendChild(el("span", { class: "badge warn", text: attN + " 项" }));
+    attention.appendChild(attHead);
+    if (!attN) {
+      attention.appendChild(el("div", { class: "ov-empty", text: "当前没有待人工处理事项。" }));
     } else {
+      needHuman.forEach((i) => {
+        attention.appendChild(el("div", {
+          class: "ov-row", onclick: () => openIncidentDetail(i.id),
+        }, [
+          el("div", { class: "ov-row-icon", text: "⚠", style: "color:var(--warn)" }),
+          el("div", { class: "ov-row-main" }, [
+            el("div", { class: "ov-row-title", text: zh(i.title || "") }),
+            el("div", { class: "ov-row-sub", text: "待调查 · 未关联当前工单" + (i.need_human_reason ? " · " + zh(i.need_human_reason) : "") }),
+          ]),
+          badge("需人工", "bad"),
+        ]));
+      });
       badHosts.forEach((a) => {
         const h = computeAssetHealth(a, openIncs);
-        const row = el("div", {
-          style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer",
-          onclick: () => {
+        attention.appendChild(el("div", {
+          class: "ov-row", onclick: () => {
             setMonitorSub("metrics");
             activateTab("monitor", "");
             monitorState.host = a.id;
             renderMonitor();
           },
         }, [
-          el("div", {}, [
-            el("div", { text: `${a.id} · ${a.display_name}`, style: "font-size:14px" }),
-            el("div", { class: "muted small", text: h.coverage || "" }),
+          el("div", { class: "ov-row-icon", text: "⚠", style: "color:var(--warn)" }),
+          el("div", { class: "ov-row-main" }, [
+            el("div", { class: "ov-row-title", text: `${a.id} · ${a.display_name}` }),
+            el("div", { class: "ov-row-sub", text: h.coverage || "" }),
           ]),
           badge(h.health, h.healthCls),
-        ]);
-        hostCard.appendChild(row);
+        ]));
       });
     }
-    g.appendChild(hostCard);
+    root.appendChild(attention);
+
+    /* Agent 最近活动 */
+    const act = el("div", { class: "ov-card" });
+    act.appendChild(el("div", { class: "ov-card-head" }, [el("h2", { text: "Agent 最近活动" })]));
+    if (!sessions.length) {
+      act.appendChild(el("div", { class: "ov-empty", text: "暂无最近任务记录。" }));
+    } else {
+      const statusText = { open: "进行中", active: "进行中", running: "执行中", done: "已完成", closed: "已完成", archived: "已归档", paused: "已暂停", failed: "失败" };
+      sessions.slice(0, 3).forEach((s) => {
+        const st = String(s.status || "open");
+        const cls = (st === "open" || st === "active" || st === "running") ? "ok" : st === "failed" ? "bad" : "dim";
+        act.appendChild(el("div", {
+          class: "ov-row", onclick: () => activateTab("agent", ""),
+        }, [
+          el("div", { class: "ov-row-icon", text: (st === "open" || st === "active" || st === "running") ? "◉" : "✓", style: "color:var(--ok)" }),
+          el("div", { class: "ov-row-main" }, [
+            el("div", { class: "ov-row-title", text: s.title || "(未命名会话)" }),
+            el("div", { class: "ov-row-sub", text: `${statusText[st] || st}${s.open_incident_count ? " · 关联事件 " + s.open_incident_count : ""}` }),
+          ]),
+          badge(statusText[st] || st, cls),
+        ]));
+      });
+    }
+    root.appendChild(act);
+
+    /* MAGI 健康状态 */
+    const magi = el("div", { class: "ov-card" });
+    const magiHead = el("div", { class: "ov-card-head" }, [el("h2", { text: "MAGI 健康状态" })]);
+    if (hr.total) magiHead.appendChild(el("span", { class: "muted small", text: `${hr.healthy} / ${hr.total} 正常` }));
+    magi.appendChild(magiHead);
+    const sources = (hr.sources || []);
+    const magiWrap = el("div", { class: "ov-magi" });
+    if (!sources.length) {
+      magi.appendChild(el("div", { class: "ov-empty", text: "暂无监控数据；未接入指标来源时不推断健康状态。" }));
+    } else {
+      sources.forEach((s) => {
+        const empty = !s.total;
+        const cls = empty ? "dim" : s.state === "ok" ? "ok" : s.state === "warn" ? "warn" : s.state === "bad" ? "bad" : "dim";
+        magiWrap.appendChild(el("div", { class: "ov-magi-cell " + cls }, [
+          el("div", { class: "ov-magi-icon", text: cls === "ok" ? "✓" : cls === "warn" ? "⏱" : cls === "bad" ? "⚠" : "?" }),
+          el("div", { text: (s.code || "").split("-")[0] || s.label || "" }),
+          el("div", { class: "muted small", text: empty ? "暂无数据" : `${s.healthy}/${s.total}` , style: "letter-spacing:0;font-family:inherit" }),
+        ]));
+      });
+      magi.appendChild(magiWrap);
+    }
+    root.appendChild(magi);
+
+    /* 基础设施概况：节点守望 + 采集概况 */
+    const infra = el("div", { class: "ov-card" });
+    infra.appendChild(el("div", { class: "ov-card-head" }, [el("h2", { text: "基础设施概况" })]));
+    const nw = res.node_watch || { level: "off", peers: [] };
+    const nwCls = { ok: "ok", warn: "warn", bad: "bad", off: "dim" }[nw.level] || "dim";
+    const nwText = nw.level === "off" ? "未启用" : nw.level === "ok" ? "在线" : nw.level === "bad" ? "异常" : "关注";
+    infra.appendChild(el("div", { class: "ov-row", onclick: () => activateTab("connections", "nodewatch"), style: "cursor:pointer" }, [
+      el("div", { class: "ov-row-main" }, [
+        el("div", { class: "ov-row-title", text: "节点守望" }),
+        el("div", { class: "ov-row-sub", text: nw.level === "off" ? "尚未开启节点守望，可到「连接 → 节点守望」配对。" : `对端 ${(nw.peers || []).length} 个` }),
+      ]),
+      badge(nwText, nwCls),
+    ]));
+    infra.appendChild(el("div", { class: "ov-row" }, [
+      el("div", { class: "ov-row-main" }, [
+        el("div", { class: "ov-row-title", text: "Prometheus 采集" }),
+        el("div", { class: "ov-row-sub", text: src.prometheus_error ? "Prometheus 不可达；原生检查仍独立运行。" : `${src.prometheus_targets ?? 0} 个目标 · ${promBad} 个异常` }),
+      ]),
+      badge(src.prometheus_error ? "未接入" : promBad ? "有异常" : "正常", src.prometheus_error ? "dim" : promBad ? "bad" : "ok"),
+    ]));
+    if (businessTotals.total) {
+      infra.appendChild(el("div", { class: "ov-row" }, [
+        el("div", { class: "ov-row-main" }, [
+          el("div", { class: "ov-row-title", text: "业务检查" }),
+          el("div", { class: "ov-row-sub", text: `${businessTotals.healthy} 项正常，${businessTotals.failed} 项异常，${businessTotals.unknown} 项未确定` }),
+        ]),
+        badge(businessTotals.failed ? "有异常" : businessTotals.unknown ? "待观察" : "正常", businessTotals.failed ? "bad" : businessTotals.unknown ? "warn" : "ok"),
+      ]));
+    }
+    root.appendChild(infra);
   } finally {
     state._overviewLoading = false;
   }
@@ -1525,7 +1679,7 @@ async function renderIncidents() {
   if (!res.ok) return;
   const list = res.loops || [];
   if (!list.length) {
-    root.appendChild(el("div", { class: "card muted", text: "无故障闭环" }));
+    root.appendChild(emptyState("暂无故障闭环", "接入告警或业务检查后，事件的调查、处置与恢复证据会显示在这里。"));
     return;
   }
   list.forEach((inc) => {
@@ -1838,7 +1992,7 @@ async function renderKnowledgeList(root) {
   }
   const list = res.knowledge || [];
   if (!list.length) {
-    root.appendChild(el("div", { class: "card muted", text: "无匹配知识" }));
+    root.appendChild(emptyState("无匹配知识", "换个关键词或调整类型/状态筛选试试。"));
     return;
   }
   list.forEach((k) => {
@@ -1846,8 +2000,10 @@ async function renderKnowledgeList(root) {
     card.onclick = () => openKnowledgeDoc(k.id);
     card.appendChild(el("h2", { text: k.title, style: "font-size:15px;margin-bottom:6px" }));
     const meta = el("div", { class: "muted small", style: "display:flex;gap:10px;flex-wrap:wrap;align-items:center" });
-    meta.appendChild(badge(k.type, k.type === "issue" ? "warn" : k.type === "procedure" ? "dim" : "ok"));
-    meta.appendChild(badge(k.status, k.status === "active" ? "ok" : k.status === "deprecated" ? "bad" : "dim"));
+    const typeLabel = { issue: "问题", procedure: "流程", system: "系统", reference: "参考" };
+    const statusLabel = { active: "生效", deprecated: "已弃用", invalid: "未生效", draft: "草稿" };
+    meta.appendChild(badge(typeLabel[k.type] || k.type, k.type === "issue" ? "warn" : k.type === "procedure" ? "dim" : "ok"));
+    meta.appendChild(badge(statusLabel[k.status] || k.status, k.status === "active" ? "ok" : k.status === "deprecated" ? "bad" : "dim"));
     meta.appendChild(el("span", { text: "id: " + k.id }));
     card.appendChild(meta);
     if ((k.objects || []).length) {
@@ -1861,7 +2017,7 @@ async function renderKnowledgeList(root) {
       card.appendChild(el("div", { class: "muted small", text: "标签: " + k.tags.join(" · ") }));
     }
     card.appendChild(el("div", { class: "row-actions", style: "margin-top:10px" }, [
-      el("button", { class: "btn small primary", text: "阅读文档", onclick: (e) => { e.stopPropagation(); openKnowledgeDoc(k.id); } }),
+      el("button", { class: "btn small", text: "阅读文档", onclick: (e) => { e.stopPropagation(); openKnowledgeDoc(k.id); } }),
     ]));
     root.appendChild(card);
   });
@@ -1954,8 +2110,8 @@ async function renderAudit() {
     kw.value = ""; from.value = ""; to.value = ""; doSearch();
   }});
   row.appendChild(el("label", { text: "关键词" }, [kw]));
-  row.appendChild(el("label", { text: "从" }, [from]));
-  row.appendChild(el("label", { text: "到" }, [to]));
+  row.appendChild(el("label", { text: "开始" }, [from]));
+  row.appendChild(el("label", { text: "结束" }, [to]));
   row.appendChild(btn);
   row.appendChild(btnReset);
   bar.appendChild(row);
@@ -1975,29 +2131,66 @@ async function renderAudit() {
     if (!res.ok) return;
     const list = res.audit || [];
     if (!list.length) {
-      resultDiv.appendChild(el("div", { class: "card muted", text: "无匹配记录" }));
+      resultDiv.appendChild(emptyState("无匹配记录", "调整筛选条件或时间范围后重试。"));
       return;
     }
-    const table = el("table");
-    table.appendChild(el("tr", {}, [
-      el("th", { text: "时间" }), el("th", { text: "主体" }), el("th", { text: "条目" }), el("th", { text: "资产/对象" }), el("th", { text: "详情" }),
-    ]));
-    list.forEach((a) => {
-      const detail = (() => {
-        try {
-          const d = JSON.parse(a.detail_json || "{}");
-          return Object.entries(d).map(([k, v]) => `${k}=${v}`).join(" ").slice(0, 80);
-        } catch { return ""; }
-      })();
+    const detailText = (a) => {
+      try {
+        const d = JSON.parse(a.detail_json || "{}");
+        return Object.entries(d).map(([k, v]) => `${k}=${v}`).join(" ");
+      } catch { return ""; }
+    };
+    const pageSize = 50;
+    const pages = Math.max(1, Math.ceil(list.length / pageSize));
+    let page = 0;
+    const renderPage = () => {
+      resultDiv.innerHTML = "";
+      const meta = el("div", {
+        class: "muted small",
+        style: "margin:10px 2px 8px;display:flex;gap:12px;align-items:center;flex-wrap:wrap",
+      }, [el("span", { text: `共 ${list.length} 条${list.length >= 200 ? "（最多返回 200 条，可缩小时间范围）" : ""}` })]);
+      const pager = el("div", { style: "display:flex;gap:8px;align-items:center;margin-left:auto" });
+      const prev = el("button", {
+        class: "btn small", text: "上一页", onclick: () => { if (page > 0) { page -= 1; renderPage(); } },
+      });
+      const next = el("button", {
+        class: "btn small", text: "下一页", onclick: () => { if (page < pages - 1) { page += 1; renderPage(); } },
+      });
+      if (page <= 0) prev.disabled = true;
+      if (page >= pages - 1) next.disabled = true;
+      pager.appendChild(prev);
+      pager.appendChild(el("span", { class: "muted small", text: `${page + 1} / ${pages}` }));
+      pager.appendChild(next);
+      meta.appendChild(pager);
+      resultDiv.appendChild(meta);
+
+      const table = el("table", { class: "audit-table" });
       table.appendChild(el("tr", {}, [
-        el("td", { text: fmtTime(a.at) }),
-        el("td", { text: a.actor_type + ":" + a.actor_id }),
-        el("td", { text: a.entry }),
-        el("td", { text: (a.asset_id || "-") + "/" + (a.object_id || "-") }),
-        el("td", { class: "muted small", text: detail }),
+        el("th", { text: "时间" }), el("th", { text: "主体" }), el("th", { text: "条目" }), el("th", { text: "资产/对象" }), el("th", { text: "详情" }),
       ]));
-    });
-    resultDiv.appendChild(table);
+      list.slice(page * pageSize, (page + 1) * pageSize).forEach((a) => {
+        const detail = detailText(a);
+        const detailCell = el("td", { class: "muted small audit-detail", text: detail, title: detail });
+        const row = el("tr", {
+          style: "cursor:pointer",
+          onclick: () => showModal("审计详情 · " + (a.entry || ""), [
+            el("div", { class: "form-col" }, [
+              el("p", { class: "muted small", text: `${fmtTime(a.at)} · ${a.actor_type}:${a.actor_id} · ${(a.asset_id || "-") + "/" + (a.object_id || "-")}` }),
+              el("pre", { class: "audit-detail-full", text: detail || "（无详情）" }),
+            ]),
+          ]),
+        }, [
+          el("td", { text: fmtTime(a.at), style: "white-space:nowrap" }),
+          el("td", { text: a.actor_type + ":" + a.actor_id }),
+          el("td", { text: a.entry }),
+          el("td", { text: (a.asset_id || "-") + "/" + (a.object_id || "-"), style: "white-space:nowrap" }),
+          detailCell,
+        ]);
+        table.appendChild(row);
+      });
+      resultDiv.appendChild(table);
+    };
+    renderPage();
   }
   doSearch();
 }
@@ -2193,7 +2386,7 @@ function showChannelResult(assetId, out, role) {
       el("pre", {
         class: "small",
         style: "white-space:pre-wrap;color:var(--dim)",
-        text: String(out.raw.output).slice(0, 400),
+        text: ellipsize(out.raw.output, 400),
       }),
     ]));
   }
@@ -3352,6 +3545,14 @@ on("modal-close", "click", () => {
   setTabHash(state.tab, "");
   document.querySelectorAll(".modal-actions .btn-trust").forEach((b) => b.remove());
 });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("modal").classList.contains("hidden")) {
+    e.preventDefault();
+    $("modal").classList.add("hidden");
+    setTabHash(state.tab, "");
+    document.querySelectorAll(".modal-actions .btn-trust").forEach((b) => b.remove());
+  }
+});
 
 /* ---- 主机监控 ---- */
 const monitorState = {
@@ -3891,7 +4092,7 @@ function stopMonitorAuto() {
     clearInterval(monitorState.autoTimer);
     monitorState.autoTimer = null;
     const b = $("monitor-auto");
-    if (b) b.textContent = "自动 30s";
+    if (b) { b.textContent = "自动刷新 30s"; b.classList.remove("active-toggle"); b.setAttribute("aria-pressed", "false"); }
   }
 }
 
@@ -3902,7 +4103,7 @@ on("monitor-auto", "click", () => {
     if (state.tab === "monitor" && state.monitorSub === "metrics") renderMonitor();
   }, 30000);
   const b = $("monitor-auto");
-  if (b) b.textContent = "停止自动";
+  if (b) { b.textContent = "停止自动刷新"; b.classList.add("active-toggle"); b.setAttribute("aria-pressed", "true"); }
 });
 on("monitor-host", "change", (e) => {
   selectMonitorHost(e.target.value);
@@ -4343,7 +4544,7 @@ async function loadNotifyOutbox() {
   const rows = res.outbox || [];
   root.innerHTML = "";
   if (!rows.length) {
-    root.appendChild(el("p", { class: "muted small", text: "暂无记录" }));
+    root.appendChild(emptyState("暂无发送记录", "通知渠道发出的消息会记录在这里。"));
     return;
   }
   const table = el("table", {});
@@ -4363,7 +4564,7 @@ async function loadNotifyOutbox() {
       el("td", { class: "small muted", text: fmtTime(r.created_at) }),
       el("td", { class: "small", text: chLabel }),
       el("td", {}, [badge(stTxt, stCls)]),
-      el("td", { class: "small", text: String(r.body || "").slice(0, 80) }),
+      el("td", { class: "small", text: ellipsize(r.body, 80), title: String(r.body || "") }),
       el("td", { class: "small muted", text: r.last_error || "" }),
       el("td", {}, r.state === "failed" ? [el("button", {
         class: "btn small",
@@ -4550,7 +4751,7 @@ async function renderMessages() {
   const items = res.items || [];
   root.innerHTML = "";
   if (!items.length) {
-    root.appendChild(el("p", { class: "muted small", text: "没有符合条件的消息" }));
+    root.appendChild(emptyState("没有符合条件的消息", "调整平台/方向/状态或时间范围后重试。"));
   } else {
     const table = el("table", {});
     table.appendChild(el("tr", {}, [
@@ -4574,7 +4775,7 @@ async function renderMessages() {
         el("td", {}, [msgDirBadge(m.direction)]),
         el("td", { class: "small", text: m.sender || "-" }),
         el("td", { class: "small", text: m.target || "-" }),
-        el("td", { class: "small", text: String(m.body || "").slice(0, 60) + (String(m.body || "").length > 60 ? "…" : "") }),
+        el("td", { class: "small", text: ellipsize(m.body, 60), title: String(m.body || "") }),
         el("td", {}, [msgStateBadge(m.state)]),
       ]);
       table.appendChild(tr);
@@ -4585,7 +4786,7 @@ async function renderMessages() {
   if (page) {
     const from = msgState.total ? msgState.offset + 1 : 0;
     const to = Math.min(msgState.offset + msgState.limit, msgState.total);
-    page.textContent = `${from}-${to} / ${msgState.total}`;
+    page.textContent = `共 ${msgState.total} 条 · ${from}-${to}`;
   }
 }
 
@@ -4630,7 +4831,7 @@ function openMessageDetail(m) {
         rel.appendChild(el("p", {
           class: "small",
           style: "margin:4px 0;padding:6px 8px;background:rgba(255,255,255,.04);border-radius:6px",
-          text: `${fmtTime(x.at)} [${x.state}] ${String(x.body || "").slice(0, 120)}`,
+          text: `${fmtTime(x.at)} [${x.state}] ${ellipsize(x.body, 120)}`,
         }));
       });
       $("modal-body").appendChild(rel);
@@ -4719,7 +4920,7 @@ function pcAddr(x) {
 
 function pcShortErr(s) {
   if (!s) return "";
-  return String(s).replace(/^Get\s+"/, "").replace(/":.*/, "").slice(0, 48);
+  return ellipsize(String(s).replace(/^Get\s+"/, "").replace(/":.*/, ""), 48);
 }
 
 function renderPcTargets() {
@@ -5909,7 +6110,7 @@ async function openExtDetail(tid) {
         el("td", {}, [extStatusBadge(r.status)]),
         el("td", { text: r.report_kind || "run" }),
         el("td", { text: fmtTime(r.reported_at) }),
-        el("td", { text: (r.message || r.detail || "").slice(0, 80) }),
+        el("td", { text: ellipsize(r.message || r.detail || "", 80), title: String(r.message || r.detail || "") }),
       ]));
     });
     t2.appendChild(tb);

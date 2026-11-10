@@ -143,7 +143,7 @@ def discover_skills(*, home: Path | None = None, workdir: Path | None = None) ->
                 value = match.group(1).strip().strip("\"'") if match else ""
                 return value if value not in ("|", ">") else ""
             name = field("name")[:120] or current.name
-            description = field("description")[:400] or "未提供单行说明，可在服务端技能文件中查看详情。"
+            description = field("description")[:2000] or "未提供单行说明，可在服务端技能文件中查看详情。"
             items.append({"id": hashlib.sha256(str(path).encode()).hexdigest()[:20], "name": name, "description": description,
                           "source": source, "path": str(path), "status": "discovered", "loaded": None})
         if truncated: break

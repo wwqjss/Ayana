@@ -105,30 +105,76 @@
     </form>
   </div>
 
-  <div id="main-view" class="hidden">
-
-    <header class="topbar">
-
-      <div class="brand">Ayana <span class="ver" id="ver"></span></div>
-
-      <nav>
-
-        <button data-tab="overview" class="tab active">总览</button>
-
-        <button data-tab="incidents" class="tab">事件</button>
-
-        <button data-tab="monitor" class="tab">资源</button>
-        <button data-tab="agent" class="tab">Agent</button>
-        <button data-tab="connections" class="tab">连接</button>
-
-        <button data-tab="notify" class="tab">通知</button>
-
-        <button data-tab="knowledge" class="tab">知识</button>
-
-
-        <button data-tab="audit" class="tab">审计</button>
-
+  <div id="main-view" class="hidden app-shell">
+    <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <span class="sidebar-brand-mark" aria-hidden="true">A</span>
+        <span>AYANA</span>
+        <button class="sidebar-toggle" id="sidebar-toggle" type="button" aria-label="折叠侧栏" title="折叠侧栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+        </button>
+      </div>
+      <nav class="sidebar-nav" aria-label="主导航">
+        <div class="nav-group-label">工作区</div>
+        <button data-tab="overview" class="tab active" type="button" title="总览">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>总览</span>
+        </button>
+        <button data-tab="agent" class="tab" type="button" title="Agent">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2.5"/><path d="M12 8V5M9 3h6"/><circle cx="9.2" cy="13" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.8" cy="13" r="1.1" fill="currentColor" stroke="none"/></svg>
+          <span>Agent</span>
+        </button>
+        <button data-tab="incidents" class="tab" type="button" title="事件">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4l8.5 15h-17L12 4z"/><path d="M12 10v4M12 16.5v.5"/></svg>
+          <span>事件</span>
+        </button>
+        <button data-tab="monitor" class="tab" type="button" title="资源">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="5" rx="1.5"/><rect x="3.5" y="14.5" width="17" height="5" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>
+          <span>资源</span>
+        </button>
+        <div class="nav-group-label">记录与管理</div>
+        <button data-tab="audit" class="tab" type="button" title="审计">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7 3.5h10a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg>
+          <span>审计</span>
+        </button>
+        <button data-tab="knowledge" class="tab" type="button" title="知识库">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 5.5A1.5 1.5 0 0 1 6.5 4H18v14H6.5A1.5 1.5 0 0 0 5 19.5v-14z"/><path d="M5 19.5A1.5 1.5 0 0 1 6.5 18H18v2H6.5A1.5 1.5 0 0 1 5 19.5z"/><path d="M9 8h5"/></svg>
+          <span>知识库</span>
+        </button>
+        <button data-tab="connections" class="tab" type="button" title="连接">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M8 3v5M16 3v5M6.5 8h11v3a5.5 5.5 0 0 1-5.5 5.5A5.5 5.5 0 0 1 6.5 11V8z"/><path d="M12 16.5V21"/></svg>
+          <span>连接</span>
+        </button>
+        <button data-tab="notify" class="tab" type="button" title="通知">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 10a6 6 0 1 1 12 0c0 4 1.5 5.5 1.5 5.5h-15S6 14 6 10z"/><path d="M10 19a2 2 0 0 0 4 0"/></svg>
+          <span>通知</span>
+        </button>
       </nav>
+      <div class="sidebar-foot">
+        <button data-tab="settings" class="tab" type="button" title="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="topbar">
+        <button class="icon-btn sidebar-drawer-toggle" id="sidebar-drawer-toggle" type="button" aria-label="打开导航">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="crumb">
+          <span class="crumb-brand">AYANA</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-page" id="page-crumb">总览</span>
+          <span class="brand ver" id="ver"></span>
+        </div>
+        <div class="topbar-spacer"></div>
+        <div class="topbar-actions">
+          <button class="icon-btn" id="top-settings-btn" type="button" aria-label="设置" title="设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
 
       <div class="user-box account-control">
         <button id="account-menu-btn" class="account-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
@@ -159,30 +205,14 @@
           </button>
         </div>
       </div>
+        </div>
+      </header>
 
-    </header>
-
-
-
-    <main>
+      <main class="workspace">
 
       <section id="tab-overview" class="tab-panel">
 
-        <div class="banner ok hidden" id="quiet-banner">没有需要你处理的事情</div>
-
-        <div class="banner warn hidden" id="human-banner">需要人工介入</div>
-
-        <div class="card" style="margin-bottom:12px">
-          <h2>待办驾驶舱</h2>
-          <p class="muted small">只显示需要你关注、处理、审批的事项。完整监控列表请到「资源」。</p>
-          <div class="form-row" style="margin-top:10px">
-            <button class="btn" id="overview-goto-monitor" type="button">查看资源监控</button>
-            <button class="btn" id="overview-goto-incidents" type="button">查看事件</button>
-            <button class="btn" id="overview-goto-notify" type="button">通知与消息</button>
-          </div>
-        </div>
-
-        <div class="grid" id="overview-grid"></div>
+        <div id="overview-root"></div>
 
       </section>
 
@@ -259,7 +289,9 @@
 
             <span class="badge ok">正常</span>
 
-            <span class="badge warn">偏高 / 部分未观测</span>
+            <span class="badge warn">偏高</span>
+
+            <span class="badge dim">部分未观测</span>
 
             <span class="badge bad">异常</span>
 
@@ -293,7 +325,7 @@
 
             <button class="btn primary" id="monitor-refresh" type="button">刷新</button>
 
-            <button class="btn" id="monitor-auto" type="button">自动 30s</button>
+            <button class="btn" id="monitor-auto" type="button" aria-pressed="false">自动刷新 30s</button>
 
           </div>
 
@@ -492,7 +524,7 @@
             <div id="aw-task-feedback" class="aw-task-feedback hidden" role="status" aria-live="polite"></div>
             <div id="aw-terminal" class="aw-terminal">
               <div id="aw-term-host" class="aw-term-host"></div>
-              <div id="aw-term-notice" class="aw-term-notice" role="status" aria-live="polite">选择或新建会话后，点击「连接会话」进入 MiMoCode。</div>
+              <div id="aw-term-notice" class="aw-term-notice" role="status" aria-live="polite">选择左侧已有会话，或点击「新建会话」创建任务。</div>
             </div>
             <div id="aw-copy-panel" class="aw-copy-panel hidden" role="region" aria-label="复制内容">
               <div class="aw-copy-heading"><span id="aw-copy-status" role="status" aria-live="polite">复制内容</span><button type="button" class="btn ghost small" id="aw-copy-dismiss" aria-label="关闭复制内容">关闭</button></div>
@@ -506,7 +538,7 @@
               <div id="aw-progress" class="aw-muted">—</div>
             </div>
             <div class="aw-section">
-              <h4>关联告警 / Incident</h4>
+              <h4>关联告警</h4>
               <div id="aw-incidents"></div>
             </div>
             <div class="aw-section">
@@ -835,6 +867,27 @@
 
       </section>
 
+      <!-- 设置：独立配置页（复用原设置窗口结构，不再是弹窗） -->
+      <section id="tab-settings" class="tab-panel settings-page settings-dialog hidden" role="region" aria-labelledby="settings-title">
+        <div class="settings-window">
+          <aside class="settings-sidebar">
+            <div class="settings-sidebar-head">
+              <h2 id="settings-title">设置</h2>
+              <p>账户与运行配置</p>
+            </div>
+            <nav id="settings-nav" class="settings-nav" aria-label="设置分类"></nav>
+            <div class="settings-sidebar-foot"><span class="settings-brand-mark" aria-hidden="true">A</span><span>Ayana</span></div>
+          </aside>
+          <section class="settings-main" aria-labelledby="settings-section-title">
+            <header class="settings-header">
+              <h2 id="settings-section-title">模型</h2>
+            </header>
+            <div id="settings-content" class="settings-content" role="region" aria-labelledby="settings-section-title" tabindex="-1"></div>
+            <footer id="settings-actions" class="settings-actions"></footer>
+          </section>
+        </div>
+      </section>
+
     </main>
 
   </div>
@@ -1017,29 +1070,6 @@
 
         </div>
 
-  </div>
-</div>
-
-<div id="settings-dialog" class="settings-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1">
-  <div class="settings-window">
-    <aside class="settings-sidebar">
-      <div class="settings-sidebar-head">
-        <h2 id="settings-title">设置</h2>
-        <p>账户与运行配置</p>
-      </div>
-      <nav id="settings-nav" class="settings-nav" aria-label="设置分类"></nav>
-      <div class="settings-sidebar-foot"><span class="settings-brand-mark" aria-hidden="true">A</span><span>Ayana</span></div>
-    </aside>
-    <section class="settings-main" aria-labelledby="settings-section-title">
-      <header class="settings-header">
-        <h2 id="settings-section-title">模型</h2>
-        <button id="settings-close" class="settings-close" type="button" aria-label="关闭设置" title="关闭设置">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        </button>
-      </header>
-      <div id="settings-content" class="settings-content" role="region" aria-labelledby="settings-section-title" tabindex="-1"></div>
-      <footer id="settings-actions" class="settings-actions"></footer>
-    </section>
   </div>
 </div>
 

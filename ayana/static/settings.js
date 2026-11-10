@@ -69,7 +69,7 @@ function settingsDirty(value, message = "") {
 function settingsBusy(value) {
   settingsState.busy = Boolean(value);
   document.querySelectorAll("#settings-nav button").forEach((button) => { button.disabled = settingsState.busy; });
-  $("settings-dialog")?.setAttribute("aria-busy", String(settingsState.busy));
+  $("tab-settings")?.setAttribute("aria-busy", String(settingsState.busy));
 }
 function settingsAskDiscard(continuation) {
   showModal("放弃未保存的修改？", [settingsDescription(settingsState.dirtyMessage || "当前修改尚未保存，离开后将丢失。")]);
@@ -109,12 +109,34 @@ function closeSettings(force = false) {
   settingsClearSensitive();
   settingsState.opened = false; settingsState.generation += 1;
   settingsDirty(false); settingsBusy(false);
-  $("settings-dialog").classList.add("hidden");
   $("settings-content").innerHTML = ""; $("settings-actions").innerHTML = "";
-  document.body.classList.remove("settings-page-open");
-  if ($("main-view")) $("main-view").inert = false;
-  if (settingsState.returnFocus?.isConnected) settingsState.returnFocus.focus();
+  const back = settingsState.returnTab && settingsState.returnTab !== "settings" ? settingsState.returnTab : "overview";
+  settingsState.returnTab = null;
+  if (typeof activateTab === "function" && state.tab === "settings") activateTab(back, "");
   return true;
+}
+function buildSettingsNav(allowed) {
+  const navigation = $("settings-nav");
+  if (!navigation) return;
+  navigation.innerHTML = "";
+  allowed.forEach((item) => navigation.appendChild(el("button", {
+    id: "settings-nav-" + item.key, type: "button", class: "settings-nav-item", "data-section": item.key,
+    onclick: () => renderSettingsSection(item.key),
+  }, [el("span", { class: "settings-nav-icon", text: item.icon, "aria-hidden": "true" }), el("span", { text: item.label })])));
+}
+async function enterSettingsTab(section = "") {
+  if (!state.user) return;
+  if (state.user.must_change_password) { showPasswordChange(true); return; }
+  const allowed = settingsSections.filter((item) => !item.admin || state.user.is_admin);
+  if (!allowed.length) return;
+  if (!allowed.some((item) => item.key === section)) section = settingsState.opened ? settingsState.page : "model";
+  if (!allowed.some((item) => item.key === section)) section = allowed[0].key;
+  if (!settingsState.opened) {
+    settingsState.returnTab = (state.tab !== "settings" ? state.tab : settingsState.returnTab) || "overview";
+    settingsState.opened = true;
+    buildSettingsNav(allowed);
+  }
+  return renderSettingsSection(section, true);
 }
 async function openSettings(section = "model") {
   closeAccountMenu();
@@ -122,20 +144,14 @@ async function openSettings(section = "model") {
   if (state.user.must_change_password) { showPasswordChange(true); return; }
   const allowed = settingsSections.filter((item) => !item.admin || state.user.is_admin);
   if (!allowed.some((item) => item.key === section)) section = "profile";
-  if (settingsState.opened) return renderSettingsSection(section);
-  settingsState.returnFocus = document.activeElement;
-  settingsState.opened = true;
-  $("settings-dialog").classList.remove("hidden");
-  document.body.classList.add("settings-page-open");
-  const navigation = $("settings-nav"); navigation.innerHTML = "";
-  allowed.forEach((item) => navigation.appendChild(el("button", {
-    id: "settings-nav-" + item.key, type: "button", class: "settings-nav-item", "data-section": item.key,
-    onclick: () => renderSettingsSection(item.key),
-  }, [el("span", { class: "settings-nav-icon", text: item.icon, "aria-hidden": "true" }), el("span", { text: item.label })])));
-  $("settings-close").focus();
-  if ($("main-view")) $("main-view").inert = true;
-  return renderSettingsSection(section, true);
+  if (typeof activateTab === "function") {
+    if (settingsState.opened && state.tab === "settings") return renderSettingsSection(section);
+    activateTab("settings", section);
+    return;
+  }
+  return enterSettingsTab(section);
 }
+window.enterSettingsTab = enterSettingsTab;
 async function renderSettingsSection(section, confirmed = false) {
   const item = settingsSections.find((entry) => entry.key === section);
   if (!settingsState.opened || !item || (item.admin && !state.user?.is_admin)) return;
@@ -179,8 +195,6 @@ async function renderSettingsSection(section, confirmed = false) {
   }
   if (active()) { content.scrollTop = 0; }
 }
-on("settings-close", "click", () => closeSettings());
-on("settings-dialog", "click", (event) => { if (event.target === $("settings-dialog")) closeSettings(); });
 on("notify-settings-open", "click", () => openSettings("notifications"));
 window.addEventListener("beforeunload", (event) => {
   if (settingsState.opened && (settingsState.dirty || settingsState.busy)) { event.preventDefault(); event.returnValue = ""; }
@@ -191,8 +205,8 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault(); closeSettings(); return;
   }
   if (event.key === "Escape") closeAccountMenu(true);
-  if (event.key !== "Tab" || !settingsState.opened) return;
-  const overlay = !$("modal").classList.contains("hidden") ? $("modal") : $("settings-dialog");
+  if (event.key !== "Tab" || $("modal").classList.contains("hidden")) return;
+  const overlay = $("modal");
   const focusable = Array.from(overlay.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]')).filter((node) => node.getClientRects().length > 0 && !node.closest(".hidden"));
   if (!focusable.length) { event.preventDefault(); return; }
   const first = focusable[0], last = focusable[focusable.length - 1];
@@ -400,7 +414,7 @@ async function settingsConnections(context) {
   context.root.appendChild(settingsDescription("配置 Prometheus 与 Alertmanager，接入指标和告警。通知发送目标请在左侧「通知渠道」中管理。"));
   const card = settingsCard("监控接入"), prom = settingsInput("settings-prometheus-url", "url", reply.prometheus_url || ""), am = settingsInput("settings-alertmanager-url", "url", reply.alertmanager_url || "");
   card.appendChild(settingsField("Prometheus 地址", prom)); card.appendChild(settingsField("Alertmanager 地址", am));
-  card.appendChild(el("p", { class: "settings-status", text: reply.prometheus_ok ? "Prometheus 连接正常" : reply.prometheus_error || "Prometheus 暂未连接，请检查服务状态和地址。" }));
+  card.appendChild(el("p", { class: "settings-status " + (reply.prometheus_ok ? "ok" : "error"), text: reply.prometheus_ok ? "Prometheus 连接正常" : reply.prometheus_error || "连接失败，请检查监控地址和服务状态后重试。" }));
   [prom, am].forEach((input) => input.addEventListener("input", () => context.setDirty(true)));
   context.root.appendChild(card);
   context.button("保存监控接入", async () => {
