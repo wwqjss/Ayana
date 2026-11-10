@@ -237,11 +237,13 @@ main.workspace { padding: 20px 24px 40px; flex: 1; overflow-x: hidden; width: 10
 .ov-magi-cell.bad .ov-magi-icon { color: var(--bad); }
 .ov-magi-cell.dim .ov-magi-icon { color: var(--unknown); }
 
-/* 侧栏折叠：仅图标 */
+/* 侧栏折叠：仅图标（展开按钮常驻，可拉回） */
 .sidebar.collapsed { width: 56px; }
 .sidebar.collapsed .sidebar-brand span:not(.sidebar-brand-mark) { display: none; }
-.sidebar.collapsed .sidebar-brand { padding: 16px 0 12px; justify-content: center; }
-.sidebar.collapsed .sidebar-toggle { display: none; }
+.sidebar.collapsed .sidebar-brand {
+  flex-direction: column; gap: 8px; padding: 14px 0 10px; justify-content: center;
+}
+.sidebar.collapsed .sidebar-toggle { display: grid; margin: 0; }
 .sidebar.collapsed .nav-group-label { height: 1px; padding: 8px 0 0; overflow: hidden; color: transparent; border-top: 1px solid var(--line); margin: 6px 8px 2px; }
 .sidebar.collapsed .sidebar-nav { padding: 4px 8px 10px; }
 .sidebar.collapsed .sidebar-nav .tab { justify-content: center; padding: 8px 0; }
@@ -1166,19 +1168,7 @@ body.settings-open, body.settings-page-open { overflow: hidden; }
 .modal-card .form-col > p { color: #9aa4b2; font-size: 13px; line-height: 1.8; }
 @media (max-width: 760px) { .connection-summary-status { margin-left: 0; } .connection-row-meta { flex-basis: 100%; overflow-wrap: anywhere; } }
 
-@media (max-width: 1279px) {
-  .sidebar { width: 56px; }
-  .sidebar .sidebar-brand span:not(.sidebar-brand-mark) { display: none; }
-  .sidebar .sidebar-brand { padding: 16px 0 12px; justify-content: center; }
-  .sidebar .sidebar-toggle { display: none; }
-  .sidebar .nav-group-label { height: 1px; padding: 8px 0 0; overflow: hidden; color: transparent; border-top: 1px solid var(--line); margin: 6px 8px 2px; }
-  .sidebar .sidebar-nav { padding: 4px 8px 10px; }
-  .sidebar .sidebar-nav .tab { justify-content: center; padding: 8px 0; }
-  .sidebar .sidebar-nav .tab span { display: none; }
-  .sidebar .sidebar-foot { padding: 10px 8px; }
-  .sidebar .sidebar-foot .tab { justify-content: center; padding: 8px 0; }
-  .sidebar .sidebar-foot .tab span { display: none; }
-}
+/* ≤1279px 默认折叠由 JS（initSidebar）按用户偏好处理；折叠样式统一走 .collapsed，允许手动展开并记忆 */
 @media (max-width: 819px) {
   .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 40; transform: translateX(-100%); transition: transform .16s ease; width: 224px; box-shadow: 10px 0 30px rgba(0,0,0,.4); }
   .sidebar.drawer-open { transform: translateX(0); }

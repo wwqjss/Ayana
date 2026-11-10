@@ -897,7 +897,7 @@ document.addEventListener("click", (e) => {
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (btn.dataset.tab === "monitor") setMonitorSub("metrics");
-    activateTab(btn.dataset.tab, "");
+    activateTab(btn.dataset.tab, btn.dataset.focus || "");
     const sb = $("sidebar");
     if (sb && window.matchMedia("(max-width: 819px)").matches) closeSidebarDrawer();
   });
