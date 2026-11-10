@@ -10,9 +10,9 @@
 
 <title>Ayana</title>
 
-<link rel="stylesheet" href="/static/app.css?v=20261110-design-system-v2">
+<link rel="stylesheet" href="/static/app.css?v=20261110-design-system-v3">
 
-<link rel="stylesheet" href="/static/workbench.css?v=20261110-design-system-v2">
+<link rel="stylesheet" href="/static/workbench.css?v=20261110-design-system-v3">
 
 <link rel="stylesheet" href="/static/xterm/xterm.css">
 
@@ -542,90 +542,91 @@
           <button id="connections-add-open" class="btn primary" type="button">添加主机</button>
         </header>
         <nav class="subnav workspace-tabs" id="connections-subnav" aria-label="连接分类">
-          <button data-sub="hosts" class="subtab active" type="button">主机与凭据</button>
+          <button data-sub="hosts" class="subtab active" type="button">主机</button>
+          <button data-sub="groups" class="subtab" type="button">账号组</button>
+          <button data-sub="creds" class="subtab" type="button">凭据库</button>
           <button data-sub="nodewatch" class="subtab" type="button">节点守望</button>
         </nav>
         <div id="connections-sub-hosts" class="subpanel">
           <p id="connections-load-error" class="workspace-feedback" role="alert" aria-live="polite"></p>
-          <details open id="account-groups-panel" class="workspace-disclosure">
-            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">账号组</span><span class="workspace-summary-note">建组、挂已有 SSH 账号；Agent 默认账号组与会话账号组均从这里选择</span></span></summary>
-            <div class="workspace-disclosure-body">
-              <div id="account-groups-list"></div>
-              <div class="form-row workspace-form" id="account-group-create">
-                <label>账号组名称<input id="ag-name" placeholder="你自定义，如 ops / monitor / default" autocomplete="off"></label>
-                <label>显示名<input id="ag-label" placeholder="例如 运维账号"></label>
-                <label class="workspace-field-wide">描述<input id="ag-desc" placeholder="可选。组名只是标签，不代表权限"></label>
-                <div class="workspace-actions"><button class="btn primary" id="ag-create-btn" type="button">创建账号组</button></div>
-              </div>
-              <div class="form-row workspace-form workspace-inset" id="ag-assign-form">
-                <label>账号组<select id="ag-assign-group"></select></label>
-                <label>主机<select id="ag-assign-asset"></select></label>
-                <label>已有凭据<select id="ag-assign-cred"><option value="">沿用已有账号凭据</option></select></label>
-                <label>登录用户<input id="ag-assign-user" placeholder="root" autocomplete="off"></label>
-                <div class="workspace-actions"><button class="btn primary" id="ag-assign-btn" type="button">把账号挂进组</button></div>
-                <p class="workspace-feedback" id="ag-msg" aria-live="polite"></p>
-              </div>
+          <div class="conn-toolbar">
+            <input id="conn-host-search" class="conn-search" type="search" placeholder="搜索主机名称、地址…" autocomplete="off">
+            <span id="host-list-count" class="workspace-count" aria-live="polite">—</span>
+          </div>
+          <div id="host-list" class="conn-list"></div>
+        </div>
+        <div id="connections-sub-groups" class="subpanel hidden">
+          <div class="conn-toolbar">
+            <p class="workspace-description">管理 SSH 账号及其分组；Agent 默认账号组与会话账号组均从这里选择。</p>
+            <button id="group-create-open" class="btn primary" type="button">+ 新建账号组</button>
+          </div>
+          <div id="account-groups-list" class="conn-list"></div>
+        </div>
+        <div id="connections-sub-creds" class="subpanel hidden">
+          <div class="conn-toolbar">
+            <p class="workspace-description">管理密码与密钥，列表仅显示凭据摘要。</p>
+            <span class="conn-toolbar-actions">
+              <span id="ssh-creds-count" class="workspace-count" aria-live="polite">—</span>
+              <button id="cred-import-open" class="btn" type="button">导入凭据</button>
+              <button id="cred-gen-open" class="btn primary" type="button">生成密钥对</button>
+            </span>
+          </div>
+          <div id="ssh-creds" class="conn-list"></div>
+        </div>
+        <!-- 表单暂存：保留原 id 供既有事件绑定使用，打开抽屉时移入 -->
+        <div id="conn-form-stash" class="hidden" aria-hidden="true">
+          <div class="form-row workspace-form" id="account-group-create">
+            <label>账号组名称<input id="ag-name" placeholder="你自定义，如 ops / monitor / default" autocomplete="off"></label>
+            <label>显示名<input id="ag-label" placeholder="例如 运维账号"></label>
+            <label class="workspace-field-wide">描述<input id="ag-desc" placeholder="可选。组名只是标签，不代表权限"></label>
+            <div class="workspace-actions"><button class="btn primary" id="ag-create-btn" type="button">创建账号组</button></div>
+            <p class="workspace-feedback" id="ag-msg" aria-live="polite"></p>
+          </div>
+          <div class="form-row workspace-form" id="ag-assign-form">
+            <label>账号组<select id="ag-assign-group"></select></label>
+            <label>主机<select id="ag-assign-asset"></select></label>
+            <label>已有凭据<select id="ag-assign-cred"><option value="">沿用已有账号凭据</option></select></label>
+            <label>登录用户<input id="ag-assign-user" placeholder="root" autocomplete="off"></label>
+            <div class="workspace-actions"><button class="btn primary" id="ag-assign-btn" type="button">把账号挂进组</button></div>
+          </div>
+          <div id="host-add-form" class="form-row workspace-form">
+            <label>主机 ID<input id="host-id" placeholder="例如 web-01" autocomplete="off"></label>
+            <label>名称<input id="host-name" placeholder="主机显示名称"></label>
+            <label>地址<input id="host-addr" placeholder="IP 地址或域名" autocomplete="off"></label>
+            <label>端口<input id="host-port" type="number" value="22" min="1" max="65535"></label>
+            <label>用户<input id="host-user" placeholder="root" autocomplete="off"></label>
+            <label>账号组<span class="workspace-inline"><select id="host-role"></select><button class="btn" id="role-add-btn" type="button">管理账号组</button></span></label>
+            <label>认证方式<select id="host-auth"><option value="password">密码</option><option value="key">私钥</option><option value="cred">已有凭据</option><option value="none">暂不配置</option></select></label>
+            <label id="host-auth-password-wrap">密码<input id="host-password" type="password" placeholder="SSH 密码" autocomplete="new-password"></label>
+            <label id="host-auth-key-wrap" class="workspace-field-wide hidden">私钥<textarea id="host-private-key" class="secret-editor" rows="4" placeholder="粘贴完整 PEM 私钥，保留换行" autocomplete="off" spellcheck="false"></textarea></label>
+            <label id="host-auth-cred-wrap" class="hidden">凭据<select id="host-cred"><option value="">（无）</option></select></label>
+            <div class="workspace-actions workspace-field-wide"><button class="btn primary" id="host-add-btn" type="button">添加主机</button></div>
+            <div id="role-add-form" class="form-row workspace-form workspace-inset hidden">
+              <label>账号组名称<input id="role-name" placeholder="你自定义的组名，如 ops / monitor / default"></label>
+              <label>显示名<input id="role-label" placeholder="例如 运维账号"></label>
+              <label class="workspace-field-wide">描述<input id="role-desc" placeholder="可选。组名只是标签，不代表权限；实际权限由服务器账号决定"></label>
+              <div class="workspace-actions"><button class="btn primary" id="role-save-btn" type="button">保存账号组</button><button class="btn" id="role-cancel-btn" type="button">取消</button></div>
             </div>
-          </details>
-          <details id="hosts-panel" class="workspace-disclosure">
-            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">主机列表</span><span class="workspace-summary-note">展开查看主机状态、连接账户与操作</span></span><span id="host-list-count" class="workspace-count" aria-live="polite">—</span></summary>
-            <div class="workspace-disclosure-body"><div id="host-list"></div></div>
-          </details>
-          <details id="credentials-panel" class="workspace-disclosure">
-            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">凭据库</span><span class="workspace-summary-note">管理密码与密钥，列表仅显示凭据摘要</span></span><span id="ssh-creds-count" class="workspace-count" aria-live="polite">—</span></summary>
-            <div class="workspace-disclosure-body">
-              <div id="ssh-creds"></div>
-              <details id="credential-editor-panel" class="workspace-inset-disclosure">
-                <summary>导入或生成凭据</summary>
-                <div class="workspace-inset-body">
-                  <p class="workspace-description">已有凭据可直接绑定到主机；私钥请粘贴完整 PEM 内容并保留换行。</p>
-                  <div class="form-row workspace-form">
-                    <label>名称<input id="ssh-cred-name" placeholder="例如 web-01-root" autocomplete="off"></label>
-                    <label>类型<select id="ssh-cred-kind"><option value="password">密码</option><option value="private_key">私钥</option></select></label>
-                    <label class="workspace-field-wide">密码或私钥<input id="ssh-cred-secret" placeholder="输入密码" type="password" autocomplete="new-password"></label>
-                  </div>
-                  <div class="workspace-actions"><button class="btn primary" id="ssh-cred-save" type="button">导入凭据</button><button class="btn" id="ssh-cred-gen" type="button">生成密钥对</button></div>
-                </div>
-              </details>
+            <p class="workspace-feedback" id="host-add-msg" aria-live="polite"></p>
+          </div>
+          <div id="credential-editor-form">
+            <p class="workspace-description">已有凭据可直接绑定到主机；私钥请粘贴完整 PEM 内容并保留换行。</p>
+            <div class="form-row workspace-form">
+              <label>名称<input id="ssh-cred-name" placeholder="例如 web-01-root" autocomplete="off"></label>
+              <label>类型<select id="ssh-cred-kind"><option value="password">密码</option><option value="private_key">私钥</option></select></label>
+              <label class="workspace-field-wide">密码或私钥<input id="ssh-cred-secret" placeholder="输入密码" type="password" autocomplete="new-password"></label>
             </div>
-          </details>
-          <details id="host-add-panel" class="workspace-disclosure">
-            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">添加主机</span><span class="workspace-summary-note">填写 SSH 连接信息，或绑定已有凭据</span></span></summary>
-            <div class="workspace-disclosure-body">
-              <div class="form-row workspace-form" id="host-add-form">
-                <label>主机 ID<input id="host-id" placeholder="例如 web-01" autocomplete="off"></label>
-                <label>名称<input id="host-name" placeholder="主机显示名称"></label>
-                <label>地址<input id="host-addr" placeholder="IP 地址或域名" autocomplete="off"></label>
-                <label>端口<input id="host-port" type="number" value="22" min="1" max="65535"></label>
-                <label>用户<input id="host-user" placeholder="root" autocomplete="off"></label>
-                <label>账号组<span class="workspace-inline"><select id="host-role"></select><button class="btn" id="role-add-btn" type="button">管理账号组</button></span></label>
-                <label>认证方式<select id="host-auth"><option value="password">密码</option><option value="key">私钥</option><option value="cred">已有凭据</option><option value="none">暂不配置</option></select></label>
-                <label id="host-auth-password-wrap">密码<input id="host-password" type="password" placeholder="SSH 密码" autocomplete="new-password"></label>
-                <label id="host-auth-key-wrap" class="workspace-field-wide hidden">私钥<textarea id="host-private-key" class="secret-editor" rows="4" placeholder="粘贴完整 PEM 私钥，保留换行" autocomplete="off" spellcheck="false"></textarea></label>
-                <label id="host-auth-cred-wrap" class="hidden">凭据<select id="host-cred"><option value="">（无）</option></select></label>
-                <div class="workspace-actions workspace-field-wide"><button class="btn primary" id="host-add-btn" type="button">添加主机</button></div>
-              </div>
-              <div id="role-add-form" class="form-row workspace-form workspace-inset hidden">
-                <label>账号组名称<input id="role-name" placeholder="你自定义的组名，如 ops / monitor / default"></label>
-                <label>显示名<input id="role-label" placeholder="例如 运维账号"></label>
-                <label class="workspace-field-wide">描述<input id="role-desc" placeholder="可选。组名只是标签，不代表权限；实际权限由服务器账号决定"></label>
-                <div class="workspace-actions"><button class="btn primary" id="role-save-btn" type="button">保存账号组</button><button class="btn" id="role-cancel-btn" type="button">取消</button></div>
-              </div>
-              <p class="workspace-feedback" id="host-add-msg" aria-live="polite"></p>
+            <div class="workspace-actions"><button class="btn primary" id="ssh-cred-save" type="button">导入凭据</button><button class="btn" id="ssh-cred-gen" type="button">生成密钥对</button></div>
+          </div>
+          <div id="connection-test-form">
+            <div class="form-row workspace-form">
+              <label>主机<select id="ssh-test-asset"></select></label>
+              <label>账号组<select id="ssh-test-role"></select></label>
             </div>
-          </details>
-          <details id="connection-test-panel" class="workspace-disclosure">
-            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">连接测试</span><span class="workspace-summary-note">选择主机和账号组，验证已保存的连接</span></span></summary>
-            <div class="workspace-disclosure-body">
-              <div class="form-row workspace-form">
-                <label>主机<select id="ssh-test-asset"></select></label>
-                <label>账号组<select id="ssh-test-role"></select></label>
-              </div>
-              <div class="workspace-actions"><button class="btn primary" id="ssh-test-btn" type="button">测试连接</button></div>
-              <p id="ssh-test-summary" class="workspace-feedback" aria-live="polite"></p>
-              <details class="workspace-diagnostics"><summary>测试详情</summary><pre id="ssh-test-out" class="small"></pre></details>
-            </div>
-          </details>
+            <div class="workspace-actions"><button class="btn primary" id="ssh-test-btn" type="button">测试连接</button></div>
+            <p id="ssh-test-summary" class="workspace-feedback" aria-live="polite"></p>
+            <details class="workspace-diagnostics"><summary>测试详情</summary><pre id="ssh-test-out" class="small"></pre></details>
+          </div>
         </div>
         <div id="connections-sub-nodewatch" class="subpanel hidden">
           <div class="card workspace-card">
@@ -1059,6 +1060,19 @@
   </div>
 </div>
 
+<div id="drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+  <div class="drawer-scrim" id="drawer-scrim"></div>
+  <aside class="drawer-panel" aria-label="详情面板">
+    <header class="drawer-head">
+      <h3 id="drawer-title"></h3>
+      <button id="drawer-close" class="icon-btn" type="button" aria-label="关闭详情">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+</div>
+
 <div id="modal" class="modal hidden">
 
   <div class="modal-card">
@@ -1114,9 +1128,9 @@
 <script src="/static/xterm/xterm-addon-fit.js"></script>
 <script src="/static/terminal_clipboard.js?v=20261027-lifecycle2"></script>
 
-<script src="/static/app.js?v=20261110-design-system-v2"></script>
-<script src="/static/settings.js?v=20261110-design-system-v2"></script>
-<script src="/static/workbench.js?v=20261110-design-system-v2"></script>
+<script src="/static/app.js?v=20261110-design-system-v3"></script>
+<script src="/static/settings.js?v=20261110-design-system-v3"></script>
+<script src="/static/workbench.js?v=20261110-design-system-v3"></script>
 
 </body>
 

@@ -548,8 +548,10 @@
         const btn = document.querySelector('nav [data-tab="connections"]');
         if (btn) btn.click();
         queueMicrotask(() => {
-          const panel = document.getElementById("account-groups-panel");
-          if (panel) { panel.open = true; panel.scrollIntoView({ block: "nearest" }); }
+          if (typeof setConnectionsSub === "function") {
+            setConnectionsSub("groups");
+            renderConnections();
+          }
         });
       } }),
       el("span", { text: "。" }),

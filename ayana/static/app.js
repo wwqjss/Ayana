@@ -793,7 +793,7 @@ function activateTab(tab, focus, assetView) {
   };
   const crumb = $("page-crumb");
   if (crumb) crumb.textContent = crumbNames[tab] || tab;
-  if (tab === "connections") setConnectionsSub(focus === "nodewatch" ? "nodewatch" : "hosts", false);
+  if (tab === "connections") setConnectionsSub(["groups", "creds", "nodewatch"].includes(focus) ? focus : "hosts", false);
   if (tab === "notify") { setNotifySub(focus === "outbox" ? "outbox" : "messages"); state.focus = state.notifySub; }
   setTabHash(tab, state.focus, state.assetView);
   refreshTab();
@@ -813,13 +813,14 @@ function setMonitorSub(sub) {
 }
 
 function setConnectionsSub(sub, updateHash = true) {
-  sub = sub === "nodewatch" ? "nodewatch" : "hosts";
+  const valid = ["hosts", "groups", "creds", "nodewatch"];
+  if (!valid.includes(sub)) sub = "hosts";
   state.connectionsSub = sub;
   document.querySelectorAll("#connections-subnav .subtab").forEach((button) => {
     button.classList.toggle("active", button.dataset.sub === sub);
     button.setAttribute("aria-selected", String(button.dataset.sub === sub));
   });
-  ["hosts", "nodewatch"].forEach((key) => {
+  valid.forEach((key) => {
     const panel = $("connections-sub-" + key);
     if (panel) panel.classList.toggle("hidden", key !== sub);
   });
@@ -2394,6 +2395,64 @@ function showChannelResult(assetId, out, role) {
   return out;
 }
 
+/* ---- 连接资源管理器：列表 + 详情抽屉 ---- */
+function openDrawer(title, contentNodes) {
+  $("drawer-title").textContent = title;
+  const body = $("drawer-body");
+  body.innerHTML = "";
+  (contentNodes || []).forEach((n) => body.appendChild(n));
+  $("drawer").classList.remove("hidden");
+}
+function restoreConnForm() {
+  const stash = $("conn-form-stash");
+  if (restoreConnForm.current && stash) stash.appendChild(restoreConnForm.current);
+  restoreConnForm.current = null;
+}
+function closeDrawer() {
+  restoreConnForm();
+  $("drawer").classList.add("hidden");
+  const body = $("drawer-body");
+  if (body) body.innerHTML = "";
+}
+function openDrawerForm(title, formId, beforeNodes = []) {
+  const form = $(formId);
+  restoreConnForm();
+  const kids = [...beforeNodes];
+  if (form) { kids.push(form); restoreConnForm.current = form; }
+  openDrawer(title, kids);
+}
+on("drawer-close", "click", closeDrawer);
+on("drawer-scrim", "click", closeDrawer);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("drawer") && !$("drawer").classList.contains("hidden")) {
+    if (!$("modal").classList.contains("hidden")) return;
+    e.preventDefault();
+    closeDrawer();
+  }
+});
+
+function detailRow(key, val) {
+  return el("div", { class: "detail-row" }, [
+    el("span", { class: "detail-key", text: key }),
+    typeof val === "string" ? el("span", { class: "detail-val", text: val }) : el("span", { class: "detail-val" }, [val]),
+  ]);
+}
+function detailRows(pairs) {
+  const box = el("div", { class: "detail-rows" });
+  pairs.forEach(([k, v]) => box.appendChild(detailRow(k, v)));
+  return box;
+}
+
+/** 三态语义：配置启用 / SSH 信任 / 最近测试（会话内结果），互不混用 */
+function connStateBadges(a, ep, testResult) {
+  const nodes = [];
+  nodes.push(badge(a.enabled ? "已启用" : "已停用", a.enabled ? "ok" : "dim"));
+  const trusted = !!(ep && ep.host_key_trusted_at && ep.host_key_sha256);
+  nodes.push(badge(ep ? (trusted ? "SSH 已信任" : "SSH 待信任") : "未配置 SSH", ep ? (trusted ? "ok" : "warn") : "dim"));
+  if (testResult) nodes.push(badge(testResult.ok ? "连接成功" : "连接失败", testResult.ok ? "ok" : "bad"));
+  return nodes;
+}
+
 function renderAccountGroups(groupRes, { hosts, creds, roles, view }) {
   const box = $("account-groups-list");
   if (!box) return;
@@ -2402,38 +2461,59 @@ function renderAccountGroups(groupRes, { hosts, creds, roles, view }) {
   if (!groupRes || !groupRes.ok) return;
   box.innerHTML = "";
   if (!groups.length) {
-    box.appendChild(el("p", { class: "muted small", text: "还没有账号组。先在下方创建一个。" }));
+    box.appendChild(emptyState("还没有账号组", "新建账号组后，可把主机账号挂进组，供 Agent 与会话选择。", el("button", {
+      class: "btn primary", type: "button", text: "+ 新建账号组",
+      onclick: () => openDrawerForm("新建账号组", "account-group-create"),
+    })));
+    return;
   }
   groups.forEach((g) => {
     const members = g.members || [];
-    const details = el("details", { class: "account-group-row" });
-    if (groups.length === 1) details.open = true;
-    details.appendChild(el("summary", { class: "account-group-head" }, [
-      el("strong", { text: g.label || g.name }),
-      el("code", { class: "small", text: g.name }),
-      g.description ? el("span", { class: "muted small", text: g.description }) : el("span"),
-      el("span", { class: "workspace-count", text: `${members.length} 个账号` }),
-      el("button", {
-        type: "button", class: "btn small danger", text: "删除组",
-        onclick: async (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          if (!window.confirm(`删除账号组「${g.label || g.name}」？组下 ${members.length} 个账号会被解绑。`)) return;
-          const r = await api("/api/ssh/account-groups?name=" + encodeURIComponent(g.name), { method: "DELETE" });
-          if (!r.ok) showModal("删除失败", [el("pre", { text: r.message || r.error || "" })]);
-          renderConnections();
-        },
-      }),
+    const card = el("div", { class: "group-card" });
+    const head = el("button", {
+      class: "group-head", type: "button",
+      onclick: () => openGroupDetail(g, { hosts, creds }),
+    }, [
+      el("span", { class: "group-head-name", text: g.label || g.name }),
+      el("code", { class: "small muted", text: g.name }),
+      el("span", { class: "group-head-count", text: `${members.length} 个账号` }),
+      el("span", { style: "margin-left:auto;display:flex;gap:8px;align-items:center" }, [
+        el("button", {
+          type: "button", class: "btn small", text: "添加账号",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            openGroupDetail(g, { hosts, creds, focusAssign: true });
+          },
+        }),
+        el("button", {
+          type: "button", class: "btn small danger", text: "删除",
+          onclick: async (ev) => {
+            ev.stopPropagation();
+            const impact = members.length
+              ? `组下 ${members.length} 个账号将被解绑（主机与凭据保留）。`
+              : "该组当前没有账号。";
+            if (!window.confirm(`删除账号组「${g.label || g.name}」？\n${impact}`)) return;
+            const r = await api("/api/ssh/account-groups?name=" + encodeURIComponent(g.name), { method: "DELETE" });
+            if (!r.ok) showModal("删除失败", [el("pre", { text: r.message || r.error || "" })]);
+            renderConnections();
+          },
+        }),
+      ]),
+    ]);
+    card.appendChild(head);
+    const table = el("table", { class: "group-members" });
+    table.appendChild(el("tr", {}, [
+      el("th", { text: "主机 / 账号" }), el("th", { text: "凭据" }), el("th", { text: "操作" }),
     ]));
-    const body = el("div", { class: "account-group-body" });
-    if (members.length) {
-      const list = el("div", { class: "account-group-members" });
-      members.forEach((m) => {
-        const cred = m.credential && m.credential.name ? ` · 凭据 ${m.credential.name}` : (m.credential_id ? " · 已绑凭据" : "");
-        list.appendChild(el("div", { class: "account-group-member" }, [
-          el("span", { text: m.asset_id || "-" }),
-          el("code", { text: `${m.username || "?"}@${m.host || "?"}:${m.port || 22}` }),
-          el("span", { class: "muted small", text: cred }),
+    members.slice(0, 6).forEach((m) => {
+      const cred = m.credential && m.credential.name ? m.credential.name : (m.credential_id ? "已绑定" : "沿用账号");
+      table.appendChild(el("tr", {}, [
+        el("td", {}, [
+          el("div", { text: m.asset_id || "-", style: "font-weight:600" }),
+          el("div", { class: "muted small", text: `${m.username || "?"}@${m.host || "?"}:${m.port || 22}` }),
+        ]),
+        el("td", { class: "muted small", text: cred }),
+        el("td", { class: "ops" }, [
           el("button", {
             type: "button", class: "btn small", text: "移出",
             onclick: async () => {
@@ -2445,54 +2525,376 @@ function renderAccountGroups(groupRes, { hosts, creds, roles, view }) {
               renderConnections();
             },
           }),
-        ]));
-      });
-      body.appendChild(list);
-    } else {
-      body.appendChild(el("p", { class: "muted small", text: "还没有挂账号。用下方「把账号挂进组」添加。" }));
+        ]),
+      ]));
+    });
+    if (members.length > 6) {
+      table.appendChild(el("tr", {}, [el("td", {
+        colspan: "3", class: "muted small",
+        text: `另有 ${members.length - 6} 个账号，点卡片进入详情查看全部。`,
+      })]));
     }
-    details.appendChild(body);
-    box.appendChild(details);
+    if (!members.length) {
+      table.appendChild(el("tr", {}, [el("td", {
+        colspan: "3", class: "muted small", text: "还没有挂账号。",
+      })]));
+    }
+    card.appendChild(table);
+    box.appendChild(card);
   });
+}
 
-  const groupSel = $("ag-assign-group");
+function syncConnFormSelects({ hosts, creds, roles, groups }) {
+  const keep = (id, options) => {
+    const input = $(id), value = input && input.value;
+    fillSelect(id, options);
+    if (input && options.some((o) => o.v === value)) input.value = value;
+  };
+  keep("host-cred", [{ v: "", t: "（无）" }, ...creds.map((c) => ({ v: c.id, t: credLabel(c) }))]);
+  keep("host-role", roles.map((r) => ({ v: r.name, t: `${r.name} · ${r.label || r.kind || ""}` })));
+  keep("ssh-test-asset", hosts.map((a) => ({ v: a.id, t: a.id + " / " + (a.display_name || "") })));
+  keep("ssh-test-role", roles.map((r) => ({ v: r.name, t: `${r.label || r.name}` })));
+  keep("ag-assign-group", groups.map((g) => ({ v: g.name, t: `${g.label || g.name} (${g.name})` })));
   const assigned = new Set();
   groups.forEach((g) => (g.members || []).forEach((m) => assigned.add(g.name + "\0" + m.asset_id)));
-  if (groupSel) {
-    const prev = groupSel.value;
-    fillSelect("ag-assign-group", groups.map((g) => ({ v: g.name, t: `${g.label || g.name} (${g.name})` })));
-    if (prev && groups.some((g) => g.name === prev)) groupSel.value = prev;
-    if (!groupSel.value && groups.length) groupSel.value = groups[0].name;
+  const currentGroup = $("ag-assign-group") && $("ag-assign-group").value;
+  keep("ag-assign-asset", hosts.map((a) => {
+    const taken = currentGroup && assigned.has(currentGroup + "\0" + a.id);
+    return { v: a.id, t: `${a.id} / ${a.display_name || ""}` + (taken ? "（已在此组）" : ""), disabled: taken };
+  }));
+  keep("ag-assign-cred", [{ v: "", t: "沿用已有账号凭据" }, ...creds.map((c) => ({ v: c.id, t: credLabel(c) }))]);
+}
+
+function openGroupDetail(g, { hosts, creds, focusAssign = false } = {}) {
+  const members = g.members || [];
+  const kids = [detailRows([
+    ["组名", g.name],
+    ["显示名", g.label || g.name],
+    ["描述", g.description || "—"],
+    ["账号数", String(members.length)],
+  ])];
+  if (members.length) {
+    const table = el("table", { class: "group-members" });
+    table.appendChild(el("tr", {}, [
+      el("th", { text: "主机 / 账号" }), el("th", { text: "凭据" }), el("th", { text: "操作" }),
+    ]));
+    members.forEach((m) => {
+      const cred = m.credential && m.credential.name ? m.credential.name : (m.credential_id ? "已绑定" : "沿用账号");
+      table.appendChild(el("tr", {}, [
+        el("td", {}, [
+          el("div", { text: m.asset_id || "-", style: "font-weight:600" }),
+          el("div", { class: "muted small", text: `${m.username || "?"}@${m.host || "?"}:${m.port || 22}` }),
+        ]),
+        el("td", { class: "muted small", text: cred }),
+        el("td", { class: "ops" }, [
+          el("button", {
+            type: "button", class: "btn small", text: "移出",
+            onclick: async () => {
+              const r = await api("/api/ssh/account-groups/member", {
+                method: "DELETE",
+                body: JSON.stringify({ asset_id: m.asset_id, group: g.name }),
+              });
+              if (!r.ok) showModal("移出失败", [el("pre", { text: r.message || r.error || "" })]);
+              closeDrawer();
+              renderConnections();
+            },
+          }),
+        ]),
+      ]));
+    });
+    kids.push(table);
+    kids.push(el("hr", { style: "border:none;border-top:1px solid var(--line);margin:16px 0" }));
   }
-  const currentGroup = groupSel && groupSel.value;
-  if (hosts && hosts.length) {
-    const prev = $("ag-assign-asset") && $("ag-assign-asset").value;
-    fillSelect("ag-assign-asset", hosts.map((a) => {
-      const taken = currentGroup && assigned.has(currentGroup + "\0" + a.id);
-      return { v: a.id, t: `${a.id} / ${a.display_name || ""}` + (taken ? "（已在此组）" : ""), disabled: taken };
+  kids.push(el("h4", { text: "添加账号到此分组", style: "margin:0 0 10px;font-size:13px" }));
+  const form = $("ag-assign-form");
+  const groupSel = $("ag-assign-group");
+  if (groupSel) groupSel.value = g.name;
+  if (form) { kids.push(form); restoreConnForm.current = form; }
+  openDrawer(g.label || g.name, kids);
+  if (focusAssign && $("ag-assign-asset")) $("ag-assign-asset").focus();
+}
+
+function openCredDetail(c) {
+  const kids = [detailRows([
+    ["名称", c.name || "(未命名)"],
+    ["类型", c.kind === "private_key" ? "私钥" : "密码"],
+    ["ID", c.id.slice(0, 12) + "…"],
+  ])];
+  const actions = el("div", { class: "detail-actions" }, [
+    el("button", {
+      class: "btn", type: "button", text: "更新凭据",
+      onclick: () => { closeDrawer(); openCredentialRotation(c); },
+    }),
+    el("button", {
+      class: "btn", type: "button", text: "部署公钥",
+      onclick: async () => {
+        const hosts = (renderConnections.view && renderConnections.view.hostsSnapshot) || [];
+        if (!hosts.length) { showModal("提示", [el("p", { text: "还没有主机，先添加主机再部署公钥。" })]); return; }
+        const sel = el("select", {}, hosts.map((h) => el("option", { value: h.id, text: `${h.id} / ${h.display_name || ""}` })));
+        showModal("部署公钥 · " + (c.name || c.id.slice(0, 10)), [
+          el("div", { class: "form-col" }, [
+            el("p", { class: "muted small", text: "把该密钥凭据的公钥安装到目标主机的 authorized_keys。" }),
+            el("label", {}, [el("span", { text: "目标主机" }), sel]),
+            el("button", {
+              class: "btn primary", type: "button", text: "部署",
+              onclick: async (ev) => {
+                ev.target.disabled = true;
+                const r = await api("/api/ssh/credentials/deploy-pubkey", { method: "POST", body: JSON.stringify({ id: c.id, asset_id: sel.value }) });
+                ev.target.disabled = false;
+                showModal("部署结果", [el("pre", { text: JSON.stringify(r, null, 2) })]);
+              },
+            }),
+          ]),
+        ]);
+      },
+    }),
+  ]);
+  kids.push(actions);
+  openDrawer(c.name || "凭据详情", kids);
+}
+
+function openHostDetail(a) {
+  const view = renderConnections.view || {};
+  const eps = a.ssh_endpoints || [];
+  const ep = eps.find((e) => e.role === "default") || eps[0];
+  const groups = view.groupsSnapshot || [];
+  const group = ep ? groups.find((g) => g.name === ep.role) : null;
+  const creds = view.credentialsSnapshot || [];
+  const cred = ep && ep.credential_id ? creds.find((c) => c.id === ep.credential_id) : null;
+  const trusted = !!(ep && ep.host_key_trusted_at && ep.host_key_sha256);
+  const testResult = (view.testResults || new Map()).get(a.id);
+  const kids = [];
+  kids.push(el("div", { style: "margin:0 0 14px;display:flex;gap:8px;flex-wrap:wrap" }, connStateBadges(a, ep, testResult)));
+  kids.push(detailRows([
+    ["连接地址", ep ? `${ep.host}:${ep.port}` : "未配置 SSH"],
+    ["登录账号", ep ? (ep.username || "root") : "—"],
+    ["账号组", group ? (group.label || group.name) : (ep ? ep.role : "—")],
+    ["凭据", cred ? `${cred.name || cred.id.slice(0, 10)}（${cred.kind === "private_key" ? "密钥" : "密码"}）` : (ep ? "沿用已有账号凭据" : "—")],
+    ["SSH 信任", ep ? (trusted ? "主机指纹已建立信任" : "首次连接需确认主机指纹") : "未配置 SSH"],
+    ["最近测试", testResult ? `${testResult.ok ? "连接成功" : "连接失败"} · ${testResult.text}` : "本轮尚未测试"],
+  ]));
+  const actions = el("div", { class: "detail-actions" }, [
+    el("button", {
+      class: "btn primary", type: "button", text: "测试连接",
+      onclick: async (ev) => {
+        ev.target.disabled = true;
+        ev.target.textContent = "测试中…";
+        const out = await testHostChannel(a.id, ep ? ep.role : "default");
+        if (!view.testResults) view.testResults = new Map();
+        view.testResults.set(a.id, { ok: !!out.ok, text: out.hint || out.detail || (out.ok ? "通过" : "未通过") });
+        closeDrawer();
+        renderConnections();
+        openHostDetail(a);
+      },
+    }),
+    el("button", {
+      class: "btn", type: "button", text: "编辑配置",
+      onclick: () => { closeDrawer(); openHostEdit(a); },
+    }),
+  ]);
+  if (ep) {
+    actions.appendChild(el("button", {
+      class: "btn", type: "button", text: "打开终端",
+      onclick: () => { closeDrawer(); openTerminal(a.id, ep); },
     }));
-    if (prev) $("ag-assign-asset").value = prev;
+    if (!trusted) {
+      actions.appendChild(el("button", {
+        class: "btn", type: "button", text: "信任 host key",
+        onclick: async () => {
+          const r = await api(`/api/assets/${a.id}/test`, { method: "POST", body: JSON.stringify({ role: ep.role }) });
+          showChannelResult(a.id, r, ep.role);
+        },
+      }));
+    }
+    actions.appendChild(el("button", {
+      class: "btn", type: "button", text: "改用密钥登录",
+      onclick: async () => {
+        closeDrawer();
+        const go = confirm("将改用密钥登录：\n1. 生成密钥对\n2. 用当前密码部署公钥\n3. 验证密钥登录\n\n确定切换？\n（点「取消」不做任何改动）");
+        if (!go) return;
+        showModal("改用密钥登录", [el("p", { text: "正在处理，请稍候…" })]);
+        const pre = await api(`/api/assets/${a.id}/test`, { method: "POST", body: JSON.stringify({ role: ep.role }) });
+        if (pre.detail === "host_key_untrusted" || pre.detail === "host_key_changed") {
+          showChannelResult(a.id, pre, ep.role);
+          return;
+        }
+        const r = await api("/api/ssh/switch-to-key", {
+          method: "POST",
+          body: JSON.stringify({ asset_id: a.id, role: ep.role, delete_password: false, trust_host_key: true }),
+        });
+        showModal("改用密钥登录", [el("p", { text: r.hint || (r.ok ? "切换完成" : "切换未完成") }), el("pre", { text: JSON.stringify(r, null, 2) })]);
+        renderConnections();
+      },
+    }));
   }
-  if (creds) {
-    const prev = $("ag-assign-cred") && $("ag-assign-cred").value;
-    fillSelect("ag-assign-cred", [{ v: "", t: "沿用已有账号凭据" }, ...creds.map((c) => ({ v: c.id, t: credLabel(c) }))]);
-    if (prev) $("ag-assign-cred").value = prev;
+  actions.appendChild(el("button", {
+    class: "btn", type: "button", text: a.enabled ? "停用" : "启用",
+    onclick: async () => {
+      const result = await api(`/api/assets/${a.id}/update`, {
+        method: "POST", body: JSON.stringify({ enabled: !a.enabled }),
+      }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
+      if (!result.ok) { showModal("操作失败", [el("p", { text: result.hint || result.error || "主机状态未保存，请重试。" })]); return; }
+      closeDrawer();
+      renderConnections();
+    },
+  }));
+  actions.appendChild(el("button", {
+    class: "btn danger", type: "button", text: "删除主机",
+    onclick: async () => {
+      if (!confirm(`删除主机 ${a.id}？会一并删除其对象与 SSH 端点。`)) return;
+      const r = await api(`/api/assets/${a.id}`, { method: "DELETE" }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
+      if (!r.ok) { showModal("删除失败", [el("p", { text: r.hint || r.error || "主机未删除，请重试。" })]); return; }
+      closeDrawer();
+      renderConnections();
+    },
+  }));
+  kids.push(actions);
+  openDrawer(a.display_name || a.id, kids);
+}
+
+function openHostEdit(a) {
+  const view = renderConnections.view || {};
+  const eps = a.ssh_endpoints || [];
+  const ep = eps.find((e) => e.role === "default") || eps[0];
+  const creds = view.credentialsSnapshot || [];
+  const groups = view.groupsSnapshot || [];
+  const nameIn = el("input", { value: a.display_name || "", placeholder: "主机显示名称" });
+  const addrIn = el("input", { value: ep ? ep.host : "", placeholder: "IP 地址或域名" });
+  const portIn = el("input", { type: "number", value: ep ? ep.port : 22, min: 1, max: 65535 });
+  const userIn = el("input", { value: ep ? (ep.username || "root") : "root", placeholder: "root" });
+  const roleSel = el("select", {}, groups.map((g) => el("option", {
+    value: g.name, text: `${g.label || g.name} (${g.name})`, ...(ep && ep.role === g.name ? { selected: true } : {}),
+  })));
+  const credSel = el("select", {}, [
+    el("option", { value: "", text: "沿用已有账号凭据" }),
+    ...creds.map((c) => el("option", { value: c.id, text: credLabel(c), ...(ep && ep.credential_id === c.id ? { selected: true } : {}) })),
+  ]);
+  const enabledChk = el("input", { type: "checkbox" });
+  enabledChk.checked = !!a.enabled;
+  const secretIn = el("input", { type: "password", placeholder: "留空则不修改认证", autocomplete: "new-password" });
+  const msg = el("p", { class: "workspace-feedback", "aria-live": "polite" });
+  const form = el("div", { class: "form-row workspace-form" }, [
+    el("label", {}, [el("span", { text: "名称" }), nameIn]),
+    el("label", {}, [el("span", { text: "地址" }), addrIn]),
+    el("label", {}, [el("span", { text: "端口" }), portIn]),
+    el("label", {}, [el("span", { text: "用户" }), userIn]),
+    el("label", {}, [el("span", { text: "账号组" }), roleSel]),
+    el("label", {}, [el("span", { text: "凭据" }), credSel]),
+    el("label", {}, [el("span", { text: "新密码 / 私钥（可选）" }), secretIn]),
+    el("label", { class: "chk", style: "flex-direction:row;align-items:center;gap:8px" }, [enabledChk, el("span", { text: "启用此主机" })]),
+    el("div", { class: "workspace-actions workspace-field-wide" }, [
+      el("button", {
+        class: "btn primary", type: "button", text: "保存配置",
+        onclick: async (ev) => {
+          ev.target.disabled = true;
+          msg.textContent = "保存中…";
+          const body = {
+            display_name: nameIn.value.trim(),
+            host: addrIn.value.trim(),
+            port: Number(portIn.value || 22),
+            username: userIn.value.trim() || "root",
+            role: roleSel.value,
+            credential_id: credSel.value || "",
+            enabled: enabledChk.checked,
+          };
+          if (secretIn.value.trim()) body.password = secretIn.value;
+          const r = await api(`/api/assets/${a.id}/update`, { method: "POST", body: JSON.stringify(body) }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
+          ev.target.disabled = false;
+          if (!r.ok) { msg.textContent = "保存失败：" + (r.hint || r.error || ""); msg.classList.add("error"); return; }
+          msg.textContent = "已保存。";
+          msg.classList.remove("error");
+          renderConnections();
+        },
+      }),
+    ]),
+    msg,
+  ]);
+  openDrawer("编辑配置 · " + (a.display_name || a.id), [form]);
+}
+
+function renderHostList(hosts) {
+  const box = $("host-list");
+  const count = $("host-list-count");
+  const view = renderConnections.view || {};
+  const query = (($("conn-host-search") && $("conn-host-search").value) || "").trim().toLowerCase();
+  const filtered = query ? hosts.filter((a) => {
+    const eps = a.ssh_endpoints || [];
+    const ep = eps.find((e) => e.role === "default") || eps[0];
+    const hay = `${a.id} ${a.display_name || ""} ${ep ? ep.host : ""} ${ep ? ep.username : ""}`.toLowerCase();
+    return hay.includes(query);
+  }) : hosts;
+  if (count) count.textContent = `${filtered.length}${query ? ` / ${hosts.length}` : ""} 台主机`;
+  if (!box) return;
+  box.innerHTML = "";
+  if (!hosts.length) {
+    box.appendChild(emptyState("还没有主机", "添加后可在这里管理 SSH 连接、凭据与账号组。", el("button", {
+      class: "btn primary", type: "button", text: "+ 添加主机",
+      onclick: () => openDrawerForm("添加主机", "host-add-form"),
+    })));
+    return;
   }
-  if (groupSel && !groupSel.dataset.bound) {
-    groupSel.dataset.bound = "1";
-    groupSel.addEventListener("change", () => renderConnections());
+  if (!filtered.length) {
+    box.appendChild(emptyState("没有匹配的主机", "换个关键词试试。"));
+    return;
   }
+  filtered.forEach((a) => {
+    const eps = a.ssh_endpoints || [];
+    const ep = eps.find((e) => e.role === "default") || eps[0];
+    const testResult = (view.testResults || new Map()).get(a.id);
+    const row = el("button", {
+      class: "conn-row", type: "button",
+      onclick: () => openHostDetail(a),
+    }, [
+      el("div", { class: "conn-row-main" }, [
+        el("div", { class: "conn-row-title", text: a.display_name || a.id }),
+        el("div", { class: "conn-row-sub", text: ep ? `${ep.host}:${ep.port}` : "未配置 SSH" }),
+      ]),
+      el("div", { class: "conn-row-status" }, connStateBadges(a, ep, testResult)),
+      el("svg", {
+        class: "conn-row-chev", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.7",
+      }, [el("path", { d: "m9 6 6 6-6 6" })]),
+    ]);
+    box.appendChild(row);
+  });
+}
+
+function renderCredList(creds) {
+  const box = $("ssh-creds");
+  const count = $("ssh-creds-count");
+  if (count) count.textContent = `${creds.length} 条凭据`;
+  if (!box) return;
+  box.innerHTML = "";
+  if (!creds.length) {
+    box.appendChild(emptyState("凭据库为空", "导入密码/私钥，或生成密钥对后绑定到主机。", el("button", {
+      class: "btn primary", type: "button", text: "导入凭据",
+      onclick: () => openDrawerForm("导入凭据", "credential-editor-form"),
+    })));
+    return;
+  }
+  creds.forEach((c) => {
+    const row = el("button", {
+      class: "conn-row", type: "button",
+      onclick: () => openCredDetail(c),
+    }, [
+      el("div", { class: "conn-row-main" }, [
+        el("div", { class: "conn-row-title", text: c.name || "(未命名)" }),
+        el("div", { class: "conn-row-sub", text: `id: ${c.id.slice(0, 12)}…` }),
+      ]),
+      el("div", { class: "conn-row-status" }, [
+        badge(c.kind === "private_key" ? "私钥" : "密码", c.kind === "private_key" ? "ok" : "warn"),
+      ]),
+      el("svg", {
+        class: "conn-row-chev", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.7",
+      }, [el("path", { d: "m9 6 6 6-6 6" })]),
+    ]);
+    box.appendChild(row);
+  });
 }
 
 async function renderConnections() {
-  const view = renderConnections.view || (renderConnections.view = { sequence: 0, hosts: new Map(), credentials: new Map() });
+  const view = renderConnections.view || (renderConnections.view = { sequence: 0, hosts: new Map(), credentials: new Map(), testResults: new Map() });
   const sequence = ++view.sequence;
   const feedback = $("connections-load-error");
-  const preserveSelect = (id, options) => {
-    const input = $(id), value = input && input.value;
-    fillSelect(id, options);
-    if (input && options.some((option) => option.v === value)) input.value = value;
-  };
   const [assetRes, credRes, roleRes, groupRes] = await Promise.all([
     api("/api/assets").catch(() => ({ ok: false })),
     api("/api/ssh/credentials").catch(() => ({ ok: false })),
@@ -2506,309 +2908,29 @@ async function renderConnections() {
   if (!roleRes?.ok) errors.push("账号组暂时无法加载。");
   if (!groupRes?.ok) errors.push("账号组成员暂时无法加载，已保留当前列表。");
   if (feedback) { feedback.textContent = errors.join(" "); feedback.classList.toggle("hidden", !errors.length); }
-  const hosts = (assetRes && assetRes.ok && assetRes.assets) || [];
+
+  const hosts = (assetRes && assetRes.ok && assetRes.assets) || view.hostsSnapshot || [];
+  if (assetRes?.ok) view.hostsSnapshot = assetRes.assets || [];
+  const creds = (credRes && credRes.ok && credRes.credentials) || view.credentialsSnapshot || [];
   if (credRes?.ok) view.credentialsSnapshot = credRes.credentials || [];
-  const creds = view.credentialsSnapshot || [];
   if (roleRes?.ok) view.rolesSnapshot = roleRes.roles || [];
   const roles = view.rolesSnapshot || [{ name: "default", label: "默认" }];
 
   renderAccountGroups(groupRes, { hosts, creds, roles, view });
+  syncConnFormSelects({ hosts, creds, roles, groups: view.groupsSnapshot || [] });
 
-  if (credRes?.ok) preserveSelect("host-cred", [{ v: "", t: "（无）" }, ...creds.map((c) => ({ v: c.id, t: credLabel(c) }))]);
-  if (roleRes?.ok) preserveSelect("host-role", roles.map((r) => ({
-    v: r.name,
-    t: `${r.name} · ${r.label || r.kind}`,
-  })));
-  if (assetRes?.ok) preserveSelect("ssh-test-asset", hosts.map((a) => ({ v: a.id, t: a.id + " / " + (a.display_name || "") })));
-  if (roleRes?.ok) preserveSelect("ssh-test-role", roles.map((r) => ({ v: r.name, t: `${r.label || r.name}` })));
+  // Tab 计数
+  const groups = view.groupsSnapshot || [];
+  const subBtns = document.querySelectorAll("#connections-subnav .subtab");
+  const subLabels = { hosts: "主机", groups: "账号组", creds: "凭据库", nodewatch: "节点守望" };
+  subBtns.forEach((b) => {
+    const k = b.dataset.sub;
+    const n = k === "hosts" ? hosts.length : k === "groups" ? groups.length : k === "creds" ? creds.length : null;
+    b.textContent = n != null ? `${subLabels[k]} ${n}` : subLabels[k] || k;
+  });
 
-  // ---- host list ----
-  const box = $("host-list");
-  const hostCount = $("host-list-count"); if (hostCount && assetRes?.ok) hostCount.textContent = String(hosts.length);
-  if (box && assetRes?.ok) {
-  box.querySelectorAll("details").forEach((row) => { if (row.dataset.assetId) view.hosts.set(row.dataset.assetId, row.open); });
-  box.innerHTML = "";
-  if (!hosts.length) {
-    box.appendChild(el("p", { class: "muted small", text: "还没有主机，添加后可在这里管理连接。" }));
-    box.appendChild(el("button", { type: "button", class: "btn primary", text: "添加第一台主机", onclick: () => {
-      const panel = $("host-add-panel"); if (panel) { panel.open = true; panel.scrollIntoView({ block: "start", behavior: "smooth" }); }
-      $("host-id")?.focus();
-    } }));
-  } else {
-    hosts.forEach((a) => {
-      const eps = a.ssh_endpoints || [];
-      const writeEp = eps.find((e) => e.role === "default") || eps[0];
-      const card = el("details", { class: "connection-row" });
-      card.dataset.assetId = a.id;
-      card.open = view.hosts.get(a.id) === true;
-      card.addEventListener("toggle", () => view.hosts.set(a.id, card.open));
-      const head = el("summary", { class: "connection-row-head" }, [
-        el("div", { class: "connection-title" }, [
-          el("span", { text: a.display_name || a.id, class: "connection-row-name" }),
-          el("span", { text: a.display_name && a.display_name !== a.id ? a.id : "", class: "muted small" }),
-        ]),
-        el("span", { class: "connection-row-meta", text: writeEp ? `${writeEp.username}@${writeEp.host}:${writeEp.port}` : "未配置 SSH" }),
-        el("div", { class: "connection-summary-status" }, [hostStatusBadge(writeEp), badge(a.enabled ? "已启用" : "已停用", a.enabled ? "ok" : "dim")]),
-      ]);
-      card.appendChild(head);
-      const tools = el("div", { class: "connection-actions" }, [
-        el("button", {
-          class: "btn small", text: "测试",
-          onclick: async () => {
-            await testHostChannel(a.id, writeEp ? writeEp.role : "default");
-            renderConnections();
-          },
-        }),
-        el("button", {
-          class: "btn small", text: a.enabled ? "停用" : "启用",
-          onclick: async () => {
-            const result = await api(`/api/assets/${a.id}/update`, {
-              method: "POST",
-              body: JSON.stringify({ enabled: !a.enabled }),
-            }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
-            if (!result.ok) { showModal("操作失败", [el("p", { text: result.hint || result.error || "主机状态未保存，请重试。" })]); return; }
-            renderConnections();
-          },
-        }),
-        el("button", {
-          class: "btn danger small", text: "删除",
-          onclick: async () => {
-            if (!confirm(`删除主机 ${a.id}？会一并删除其对象与 SSH 端点。`)) return;
-            const r = await api(`/api/assets/${a.id}`, { method: "DELETE" }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
-            if (!r.ok) { showModal("删除失败", [el("p", { text: r.hint || r.error || "主机未删除，请重试。" })]); return; }
-            renderConnections();
-          },
-        }),
-      ]);
-      const body = el("div", { class: "connection-row-body" });
-      if (writeEp) {
-        const credId = writeEp.credential_id || "";
-        const cred = creds.find((c) => c.id === credId);
-        const authLabel = cred
-          ? (cred.kind === "private_key" ? "认证：密钥" : "认证：密码")
-          : "认证：未配置";
-        const authCls = cred ? (cred.kind === "private_key" ? "ok" : "warn") : "bad";
-        body.appendChild(el("div", {
-          class: "muted small",
-          text: `SSH ${writeEp.role} · ${writeEp.username}@${writeEp.host}:${writeEp.port} · 指纹 ${writeEp.host_key_sha256 ? writeEp.host_key_sha256.slice(0, 24) + "…" : "未信任"}`,
-        }));
-        body.appendChild(el("div", { style: "margin:4px 0 8px" }, [
-          el("span", { class: "badge " + authCls, text: authLabel }),
-          cred ? el("span", {
-            class: "muted small",
-            style: "margin-left:8px",
-            text: `凭据 ${cred.name || cred.id.slice(0, 10)}`,
-          }) : el("span", { class: "muted small", style: "margin-left:8px", text: "请配置密码或密钥" }),
-        ]));
-        const actions = el("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, [
-          el("button", {
-            class: "btn small", text: "打开终端",
-            onclick: () => openTerminal(a.id, writeEp),
-          }),
-          el("button", {
-            class: "btn small", text: "信任 host key",
-            onclick: async () => {
-              const r = await api(`/api/assets/${writeEp.asset_id}/test`, {
-                method: "POST",
-                body: JSON.stringify({ role: writeEp.role }),
-              });
-              if (r.detail === "host_key_untrusted" && r.host_key_info) {
-                showChannelResult(writeEp.asset_id, r, writeEp.role);
-              } else if (r.detail === "host_key_changed") {
-                showChannelResult(writeEp.asset_id, r, writeEp.role);
-              } else if (r.host_key_trusted) {
-                showModal("提示", [el("p", { text: "主机指纹已信任，无需重复操作。" })]);
-              } else {
-                showChannelResult(writeEp.asset_id, r, writeEp.role);
-              }
-            },
-          }),
-          el("button", {
-            class: "btn small primary", text: (writeEp.host_key_trusted_at && writeEp.host_key_sha256) ? "改用密钥登录" : "信任并更换密钥",
-            onclick: async () => {
-              const go = confirm(
-                "将改用密钥登录：\n1. 生成密钥对\n2. 用当前密码部署公钥\n3. 验证密钥登录\n\n确定切换？\n（点「取消」不做任何改动）"
-              );
-              if (!go) return;
-              showModal("改用密钥登录", [el("p", { text: "正在处理，请稍候…" })]);
-              // 若未信任指纹，先走信任流程
-              const pre = await api(`/api/assets/${writeEp.asset_id}/test`, {
-                method: "POST",
-                body: JSON.stringify({ role: writeEp.role }),
-              });
-              if (pre.detail === "host_key_untrusted" || pre.detail === "host_key_changed") {
-                showChannelResult(writeEp.asset_id, pre, writeEp.role);
-                return;
-              }
-              // 先不删密码；验证通过后再问
-              const r = await api("/api/ssh/switch-to-key", {
-                method: "POST",
-                body: JSON.stringify({
-                  asset_id: writeEp.asset_id,
-                  role: writeEp.role,
-                  delete_password: false,
-                  trust_host_key: true,
-                }),
-              });
-              const kids = [];
-              kids.push(el("p", {
-                text: r.hint || (r.ok ? "切换完成" : "切换未完成"),
-                style: `font-size:14px;color:${r.ok ? "var(--ok)" : "var(--bad)"}`,
-              }));
-              const stepMap = {
-                use_password_credential: "使用当前密码凭据",
-                generated_key: "已生成密钥对",
-                deployed_pubkey: "部署公钥",
-                key_verify: "密钥登录验证",
-                switched_to_key_confirmed: "确认切换为密钥",
-                password_kept: "密码凭据已保留",
-                deleted_password: "已删除密码凭据",
-              };
-              (r.steps || []).forEach((s) => {
-                const [name] = s.split(":");
-                kids.push(el("p", {
-                  class: "small muted",
-                  text: `· ${stepMap[name] || name}${s.includes("ok=False") ? " — 失败" : s.includes("ok=True") ? " — 成功" : ""}`,
-                }));
-              });
-              if (r.verify && r.verify.error) {
-                kids.push(el("p", { class: "error small", text: "验证错误：" + r.verify.error }));
-              }
-              if (r.error) kids.push(el("p", { class: "error small", text: r.error }));
-              if (r.ok && r.public_key) {
-                kids.push(el("p", { class: "muted small", text: "已安装的公钥：" }));
-                kids.push(el("pre", { class: "small", text: r.public_key }));
-                if (!r.deleted_password) {
-                  kids.push(el("p", { class: "muted small", text: "原密码凭据已保留。请先核对其他连接是否仍在使用，再到凭据库处理。" }));
-                }
-              }
-              showModal("改用密钥登录", kids);
-              renderConnections();
-            },
-          }),
-          el("button", {
-            class: "btn small", text: "改连接信息",
-            onclick: () => {
-              sshFormModal("改连接信息 · " + a.id, [
-                { name: "host", label: "地址 (IP/域名)", value: writeEp.host, required: true },
-                { name: "username", label: "用户", value: writeEp.username || "root", required: true },
-                { name: "port", label: "端口", value: String(writeEp.port || 22), type: "number" },
-                { name: "password", label: "新密码（留空=不改凭据）", type: "password", help: "填了会更新原密码凭据，不是新建一条" },
-                { name: "private_key", label: "新私钥 PEM（留空=不改）", type: "textarea" },
-                { name: "clear_credential", label: "清空凭据（填 yes 才清空）", placeholder: "yes / 空" },
-              ], async (d) => {
-                const body = {
-                  host: d.host,
-                  username: d.username,
-                  port: Number(d.port || 22),
-                  role: writeEp.role,
-                  password: d.password || "",
-                  private_key: d.private_key || "",
-                  clear_credential: d.clear_credential.toLowerCase() === "yes",
-                };
-                return api(`/api/assets/${a.id}/update`, { method: "POST", body: JSON.stringify(body) });
-              });
-            },
-          }),
-        ]);
-        if (cred && (cred.kind === "private_key" || cred.kind === "key")) {
-          Array.from(actions.querySelectorAll("button")).filter((button) => ["改用密钥登录", "信任并更换密钥"].includes(button.textContent)).forEach((button) => button.remove());
-        }
-        body.appendChild(actions);
-      } else {
-        body.appendChild(el("div", {
-          class: "muted small",
-          text: "未配置 SSH（需要地址 + 密码或密钥）。需配置 SSH 才能远程连接与执行。",
-        }));
-        body.appendChild(el("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, [
-          el("button", {
-            class: "btn small primary", text: "配置 SSH（填密码/密钥）",
-            onclick: () => {
-              sshFormModal("配置 SSH · " + a.id, [
-                { name: "host", label: "地址 (IP/域名)", required: true, placeholder: "10.0.0.10 或 host.example.com" },
-                { name: "username", label: "用户", value: "root", required: true },
-                { name: "port", label: "端口", value: "22", type: "number" },
-                { name: "password", label: "SSH 密码（与私钥二选一）", type: "password" },
-                { name: "private_key", label: "私钥 PEM（密码留空时用）", type: "textarea" },
-              ], async (d) => {
-                return api(`/api/assets/${a.id}/update`, {
-                  method: "POST",
-                  body: JSON.stringify({
-                    host: d.host,
-                    username: d.username || "root",
-                    port: Number(d.port || 22),
-                    role: "default",
-                    password: d.password || "",
-                    private_key: d.private_key || "",
-                  }),
-                });
-              });
-            },
-          }),
-          el("button", {
-            class: "btn small", text: "测试连接",
-            onclick: () => testHostChannel(a.id, "default"),
-          }),
-        ]));
-      }
-      // objects summary
-      const objs = (a.objects || []).map((o) => o.name).slice(0, 8);
-      if (objs.length) {
-        body.appendChild(el("div", { class: "muted small", text: "对象: " + objs.join(" · ") }));
-      }
-      body.appendChild(tools);
-      card.appendChild(body);
-      box.appendChild(card);
-    });
-  }
-
-  }
-
-  // ---- credentials list ----
-  const cbox = $("ssh-creds");
-  const credentialCount = $("ssh-creds-count"); if (credentialCount && credRes?.ok) credentialCount.textContent = String(creds.length);
-  if (!cbox || !credRes?.ok) return;
-  cbox.querySelectorAll("details").forEach((row) => { if (row.dataset.credentialId) view.credentials.set(row.dataset.credentialId, row.open); });
-  cbox.innerHTML = "";
-  if (!creds.length) {
-    cbox.appendChild(el("p", { class: "muted small", text: "凭据库为空。可导入密码或私钥，也可生成密钥对。" }));
-    cbox.appendChild(el("button", { type: "button", class: "btn", text: "添加凭据", onclick: () => {
-      const panel = $("credential-editor-panel"); if (panel) panel.open = true;
-      $("ssh-cred-name")?.focus();
-    } }));
-  } else {
-    creds.forEach((credential) => {
-      const pub = credential.public_key || "";
-      const row = el("details", { class: "connection-row credential-row" });
-      row.dataset.credentialId = credential.id;
-      row.open = view.credentials.get(credential.id) === true;
-      row.addEventListener("toggle", () => view.credentials.set(credential.id, row.open));
-      row.appendChild(el("summary", { class: "connection-row-head" }, [
-        el("span", { class: "connection-row-name", text: credential.name || "未命名凭据" }),
-        badge(credential.kind === "password" ? "密码" : "密钥", "dim"),
-      ]));
-      const content = el("div", { class: "connection-row-body" });
-      content.appendChild(el("p", { class: "muted small", text: "凭据 ID：" + credential.id }));
-      if (pub) { content.appendChild(el("p", { class: "muted small", text: "公钥" })); content.appendChild(el("pre", { class: "credential-public-key", text: pub })); }
-      else content.appendChild(el("p", { class: "muted small", text: "密码已加密保存，不在界面回显。" }));
-      const deploy = el("button", { type: "button", class: "btn small", text: "部署公钥", onclick: () => {
-        if (!pub) return;
-        sshFormModal("部署公钥 · " + (credential.name || credential.id), [
-          { name: "host", label: "目标主机地址", required: true },
-          { name: "username", label: "SSH 用户", value: "root", required: true },
-          { name: "port", label: "端口", value: "22", type: "number" },
-        ], (data) => api("/api/ssh/credentials/deploy-pubkey", { method: "POST", body: JSON.stringify({
-          host: data.host, port: Number(data.port || 22), username: data.username, public_key: pub, credential_id: credential.id,
-        }) }));
-      } });
-      deploy.disabled = !pub;
-      content.appendChild(el("div", { class: "connection-actions" }, [
-        deploy,
-        el("button", { type: "button", class: "btn small", text: "更新凭据", onclick: () => openCredentialRotation(credential) }),
-      ]));
-      row.appendChild(content); cbox.appendChild(row);
-    });
-  }
+  renderHostList(hosts);
+  renderCredList(creds);
 }
 
 function openCredentialRotation(credential) {
@@ -2842,9 +2964,24 @@ function openCredentialRotation(credential) {
 }
 
 on("connections-add-open", "click", () => {
-  setConnectionsSub("hosts");
-  const panel = $("host-add-panel"); if (panel) { panel.open = true; panel.scrollIntoView({ behavior: "smooth", block: "start" }); }
+  openDrawerForm("添加主机", "host-add-form");
   $("host-id")?.focus();
+});
+on("group-create-open", "click", () => {
+  openDrawerForm("新建账号组", "account-group-create");
+  $("ag-name")?.focus();
+});
+on("cred-import-open", "click", () => {
+  openDrawerForm("导入凭据", "credential-editor-form");
+  $("ssh-cred-name")?.focus();
+});
+on("cred-gen-open", "click", () => {
+  openDrawerForm("生成密钥对", "credential-editor-form");
+  $("ssh-cred-name")?.focus();
+});
+on("conn-host-search", "input", () => {
+  const view = renderConnections.view;
+  if (view && view.hostsSnapshot) renderHostList(view.hostsSnapshot);
 });
 function syncCredentialSecretEditor() {
   const current = $("ssh-cred-secret"), kind = $("ssh-cred-kind")?.value;
