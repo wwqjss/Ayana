@@ -303,6 +303,9 @@ class IncidentService:
             return {"verdict": "none", "contract": getattr(contract, "id", ""),
                     "error": str(exc)[:120]}
 
+    # 恢复证据缺失超时（秒）：超过此时长仍无新鲜证据则转人工
+    RECOVERY_EVIDENCE_TIMEOUT_SEC = 1200
+
     def _claim_recovery_with_evidence(self, inc_id: str, *, episode_id: str = "") -> None:
         """恢复声明必须有新鲜有效证据；无证据/证据否决都不得 recovered。"""
         row = self.db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,))
@@ -323,12 +326,50 @@ class IncidentService:
         elif verdict == "no_contract":
             self._close_unverified(inc_id, episode_id=episode_id, reason="no_recovery_contract", generation=gen)
         else:
+            self._await_or_escalate_recovery(inc_id, row, ev, episode_id=episode_id, gen=gen)
+
+    def _await_or_escalate_recovery(
+        self, inc_id: str, row: dict, ev: dict, *, episode_id: str = "", gen: int = 1,
+    ) -> None:
+        """证据不足时去重记录等待事件；超时后转人工并通知。"""
+        boundary = self.db.query_one(
+            "SELECT COALESCE(MAX(id),0) AS bid FROM events WHERE incident_id=? AND type IN"
+            " ('generation_bumped','incident_reopened','incident_opened')",
+            (inc_id,),
+        )
+        bid = int(boundary["bid"]) if boundary else 0
+        first_await = self.db.query_one(
+            "SELECT id,at FROM events WHERE incident_id=?"
+            " AND type='recovery_claim_awaiting_evidence' AND id>?"
+            " ORDER BY id ASC LIMIT 1",
+            (inc_id, bid),
+        )
+        if not first_await:
             self.db.event(
                 "recovery_claim_awaiting_evidence",
                 "告警已恢复但缺少新鲜恢复证据，等待确认",
                 incident_id=inc_id, episode_id=episode_id,
                 payload={"evidence": ev},
             )
+            return
+        if int(row.get("need_human") or 0):
+            return  # 已转人工，不再重复
+        if now() - float(first_await["at"]) < self.RECOVERY_EVIDENCE_TIMEOUT_SEC:
+            return
+        reason = "recovery_evidence_timeout"
+        self.set_need_human(inc_id, reason)
+        try:
+            from .fmt import fmt_escalate
+
+            body = fmt_escalate(dict(row), reason)
+        except Exception:  # noqa: BLE001
+            body = f"需要你处理\n{row['title']}\n原因: 恢复证据缺失超时"
+        self.db.event(
+            "agent_escalated",
+            f"escalate: {reason}",
+            incident_id=inc_id,
+            payload={"reason": reason, "body": body, "generation": gen},
+        )
 
     def _recorded_recovery_evidence(self, inc_id: str, gen: int, ep: dict, contract: Any) -> dict:
         """A passed action is evidence only for its exact recovery contract and target."""

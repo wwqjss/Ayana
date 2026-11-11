@@ -200,6 +200,7 @@ def readable_reason(reason: str) -> str:
         "approval_expired": "授权请求已过期，请查看事件详情",
         "verify_failed": "恢复验证未通过，请查看事件详情",
         "unsupported_verification_profile": "该对象尚未配置恢复验证",
+        "recovery_evidence_timeout": "恢复证据缺失超时，需人工确认恢复状态",
         "propose_failed": "处置提案未能建立，请查看事件详情",
         "exec_error": "执行出错，请查看事件详情",
         "execution_blocked": "操作已批准，执行条件暂未满足；可在事件详情继续执行",
