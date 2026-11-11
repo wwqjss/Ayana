@@ -95,6 +95,10 @@ class ContractTests(unittest.TestCase):
                                        problem_family="availability").id,
             "mysql.replica.recover",
         )
+        self.assertEqual(
+            recovery_evidence_contract(alertname="NodeHostDown", problem_family="availability").id,
+            "host.recover",
+        )
         self.assertIsNone(
             recovery_evidence_contract(alertname="DiskUsageHigh", problem_family="capacity")
         )
@@ -340,6 +344,42 @@ class PreflightBudgetTests(unittest.TestCase):
         self.assertFalse(close_recovered(self.db, "inc1", generation=int(db_gen) + 5))
         st = self.loop._state("inc1")
         self.assertNotEqual(st["status"], "done")
+
+
+class HostLevelEvidenceTests(unittest.TestCase):
+    """主机级告警（无 object）不再卡死：host.recover 契约 + 无契约诚实出口。"""
+
+    def host_env(self, *, alertname="NodeHostDown", prom_verdict="green"):
+        tmp, db, incidents, prom, loop = make_env(prom_verdict)
+        self.addCleanup(close_env, tmp, db)
+        db.execute(
+            "UPDATE alert_episodes SET alertname=?, object_id='' WHERE id='ep1'",
+            (alertname,),
+        )
+        return db, incidents, prom
+
+    def test_host_level_green_evidence_recovers(self):
+        db, incidents, prom = self.host_env()
+        incidents.on_episode_resolved("ep1")
+        inc = db.query_one("SELECT status,outcome FROM incidents WHERE id='inc1'")
+        self.assertEqual((inc["status"], inc["outcome"]), ("resolved", "recovered"))
+        self.assertEqual(prom.calls, [("host.recover", "romi", "")])
+
+    def test_host_level_missing_evidence_waits_instead_of_unbound(self):
+        db, incidents, prom = self.host_env(prom_verdict="none")
+        incidents.on_episode_resolved("ep1")
+        inc = db.query_one("SELECT status,outcome FROM incidents WHERE id='inc1'")
+        self.assertEqual(inc["status"], "open")
+        self.assertEqual(prom.calls, [("host.recover", "romi", "")])
+        self.assertIsNotNone(db.query_one(
+            "SELECT 1 FROM events WHERE incident_id='inc1' AND type='recovery_claim_awaiting_evidence'"))
+
+    def test_unbound_episode_without_contract_closes_unverified(self):
+        db, incidents, prom = self.host_env(alertname="PrometheusJobMissing")
+        incidents.on_episode_resolved("ep1")
+        inc = db.query_one("SELECT status,outcome FROM incidents WHERE id='inc1'")
+        self.assertEqual((inc["status"], inc["outcome"]), ("closed", "closed_unverified"))
+        self.assertFalse(prom.calls, "无契约不得发起证据查询")
 
 
 class TimeoutEscalationTests(unittest.IsolatedAsyncioTestCase):

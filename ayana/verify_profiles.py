@@ -62,6 +62,25 @@ PROFILES: dict[str, VerificationProfile] = {
         deadline_sec=180.0,
         expect="up",
     ),
+    "host.recover": VerificationProfile(
+        id="host.recover",
+        name="主机恢复（通用）",
+        capability="host.recover",
+        object_kind="host",
+        checks=(
+            {
+                "kind": "prom_range",
+                "metric": "up",
+                "selector": {"job": "ayana-nodes", "asset": "*"},
+                "success_value": 1,
+            },
+        ),
+        warmup_sec=15.0,
+        continuous_success_sec=60.0,
+        max_sample_gap_sec=30.0,
+        deadline_sec=120.0,
+        expect="up",
+    ),
     "svc.stop": VerificationProfile(
         id="svc.stop",
         name="服务停止（人工）",
@@ -154,6 +173,10 @@ def recovery_evidence_contract(*, alertname: str, problem_family: str = "") -> V
         return None
     if a in {"targetdown", "servicedown", "probefailed"}:
         return PROFILES.get("svc.recover")
+    # 仅点名映射主机级告警；其余未知名不推断契约（审查约束），
+    # 由无契约诚实出口兜底。
+    if a == "nodehostdown":
+        return PROFILES.get("host.recover")
     return None
 
 

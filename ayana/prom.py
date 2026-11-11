@@ -270,6 +270,9 @@ class PromClient:
         checks = [c for c in getattr(profile, "checks", ()) if not c.get("optional")]
         if not checks:
             return {"verdict": "none", "contract": getattr(profile, "id", ""), "checks": []}
+        needs_service = any(str((c.get("selector") or {}).get("service") or "") for c in checks)
+        if not asset_id or (needs_service and not service):
+            return {"verdict": "none", "contract": getattr(profile, "id", ""), "reason": "unbound_target"}
         window = float(profile.continuous_success_sec)
         max_gap = float(profile.max_sample_gap_sec)
         evaluated_at = time.time()
@@ -279,8 +282,6 @@ class PromClient:
             metric = str(check.get("metric") or "")
             selector = dict(check.get("selector") or {})
             selector.update(asset=asset_id, service=service)
-            if not asset_id or not service:
-                return {"verdict": "none", "contract": profile.id, "reason": "unbound_target"}
             sel = ",".join(f'{k}="{quote(str(v))}"' for k, v in selector.items() if v)
             want = float(check.get("success_value", 1))
             try:

@@ -451,8 +451,16 @@ class IncidentService:
             if key in seen:
                 continue
             seen.add(key)
-            evidence = (self._recovery_evidence(ep) if ep["asset_id"] and (ep["object_id"] or source_check)
-                        else {"verdict": "none", "reason": "unbound_target"})
+            if not ep["asset_id"]:
+                evidence = {"verdict": "none", "reason": "unbound_target"}
+            elif ep["object_id"] or source_check or (contract and contract.object_kind == "host"):
+                evidence = self._recovery_evidence(ep)
+            elif contract is None:
+                # 无契约且无对象：诚实判不可验证，走 no_contract 关单出口，
+                # 不得永远停在 none 里干等超时。
+                evidence = {"verdict": "no_contract", "contract": ""}
+            else:
+                evidence = {"verdict": "none", "reason": "unbound_target"}
             # Fresh negative observations override a previously passed verification.
             if contract is not None and evidence.get("verdict") == "none":
                 evidence = self._recorded_recovery_evidence(inc_id, gen, ep, contract)
