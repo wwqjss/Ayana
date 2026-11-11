@@ -389,6 +389,7 @@ class App:
         self.incidents.prom = self.prom
         self.notifier = Notifier(self.db, default_target="")
         self.ops_loop.notifier = self.notifier
+        self.incidents.notifier = self.notifier
 
         self.alert_ingest = AlertIngest(self.db, incidents=self.incidents, notifier=self.notifier)
         self.notifier.set_default_target(

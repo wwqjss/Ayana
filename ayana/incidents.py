@@ -10,9 +10,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from .db import Database, new_id, now
+
+log = logging.getLogger("ayana.incidents")
 
 RECURRENCE_WINDOW = 3600.0
 
@@ -23,6 +26,7 @@ class IncidentService:
         self.session_bridge = None  # P2 薄桥，可选注入；不引入新自治
         self.auto_investigator = None  # P4.3 只读调查，可选注入
         self.prom = None  # 恢复证据评估（可选注入）；缺失时视为证据不足
+        self.notifier = None  # 通知出口（可选注入）；缺失时事件仅落库
 
     def _touch_session(self, inc_id: str, generation: int | None = None) -> None:
         """挂上调查 Session（P2）。桥缺失/失败不影响事件主流程。"""
@@ -31,13 +35,13 @@ class IncidentService:
         try:
             self.session_bridge.ensure_session(inc_id, generation=generation)
         except Exception:
-            pass
+            log.warning("ensure_session failed for %s", inc_id, exc_info=True)
         # P4.3：只读调查排队（非阻塞、失败不影响告警）
         if self.auto_investigator is not None:
             try:
                 self.auto_investigator.offer(inc_id, generation=generation)
             except Exception:
-                pass
+                log.warning("auto_investigator offer failed for %s", inc_id, exc_info=True)
 
     def upsert_from_episode(self, episode_id: str) -> str:
         ep = self.db.query_one("SELECT * FROM alert_episodes WHERE id=?", (episode_id,))
@@ -129,6 +133,7 @@ class IncidentService:
                         refire=True,
                     )
                 except Exception:
+                    log.warning("fmt_incident_open failed for %s", inc_id, exc_info=True)
                     body = f"告警复发\n{asset_id}/{object_id}: {alertname}"
                 conn.execute(
                     "INSERT INTO events(incident_id, episode_id, at, type, title, payload_json)"
@@ -300,6 +305,7 @@ class IncidentService:
             )
             return dict(out)
         except Exception as exc:  # noqa: BLE001 — 证据源故障视为证据不足
+            log.warning("recovery evidence source failed for episode %s", ep.get("id"), exc_info=True)
             return {"verdict": "none", "contract": getattr(contract, "id", ""),
                     "error": str(exc)[:120]}
 
@@ -311,6 +317,7 @@ class IncidentService:
         row = self.db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,))
         if not row or row["status"] != "open":
             return
+        row = dict(row)
         gen = int(row["generation"] or 1)
         ev = self._incident_recovery_evidence(inc_id, gen)
         verdict = ev.get("verdict")
@@ -363,13 +370,19 @@ class IncidentService:
 
             body = fmt_escalate(dict(row), reason)
         except Exception:  # noqa: BLE001
+            log.warning("fmt_escalate failed for %s", inc_id, exc_info=True)
             body = f"需要你处理\n{row['title']}\n原因: 恢复证据缺失超时"
-        self.db.event(
+        event_id = self.db.event(
             "agent_escalated",
             f"escalate: {reason}",
             incident_id=inc_id,
             payload={"reason": reason, "body": body, "generation": gen},
         )
+        if self.notifier and event_id:
+            try:
+                self.notifier.enqueue_for_event(event_id, body=body, typ="agent_escalated")
+            except Exception:  # noqa: BLE001
+                log.warning("notify agent_escalated failed for %s", inc_id, exc_info=True)
 
     def _recorded_recovery_evidence(self, inc_id: str, gen: int, ep: dict, contract: Any) -> dict:
         """A passed action is evidence only for its exact recovery contract and target."""
@@ -596,7 +609,7 @@ class IncidentService:
         try:
             self.session_bridge.close_session(inc_id, reason="incident_closed")
         except Exception:
-            pass
+            log.warning("close_session failed for %s", inc_id, exc_info=True)
 
     def set_need_human(self, inc_id: str, reason: str) -> None:
         # 兼容旧字段，同时保存并行义务；一次新的等待批准不能覆盖别的人工任务。

@@ -11,12 +11,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets as pysecrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .db import Database, new_id, now
+
+log = logging.getLogger("ayana.exttx")
 
 # ---- 常量 ----
 
@@ -1003,12 +1006,12 @@ class ExtTxService:
             try:
                 self._incidents.on_episode_resolved(ep_id)
             except Exception:
-                pass
+                log.exception("on_episode_resolved failed for %s", ep_id)
             # 外部上报的成功即恢复证据：无 firing/无阻塞时收敛 Incident
             try:
                 self._finalize_ext_recovery(inc_id, ep_id, t)
             except Exception:
-                pass
+                log.exception("finalize ext recovery failed for %s", inc_id)
         return ep_id
 
     def _finalize_ext_recovery(self, inc_id: str, episode_id: str, t: float) -> None:

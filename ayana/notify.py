@@ -9,10 +9,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from typing import Any, Awaitable, Callable
 
 from .db import Database, new_id, now
+
+log = logging.getLogger("ayana.notify")
 
 MAX_TRIES = 15
 BASE_BACKOFF = 15.0
@@ -76,6 +79,7 @@ class Notifier:
             except Exception:
                 if strict:
                     raise
+                log.warning("outbox insert failed (missing target) for %s", dedup_key, exc_info=True)
             return False
         try:
             self.db.execute(
@@ -88,6 +92,7 @@ class Notifier:
         except Exception:
             if strict:
                 raise
+            log.warning("outbox insert failed for %s", dedup_key, exc_info=True)
             return False
 
     def enqueue(
@@ -347,6 +352,7 @@ class Notifier:
                 body = payload["body"]
             return self._enqueue_plan(event_id, body, self._event_plan(event_id, establish=True))
         except Exception:
+            log.exception("enqueue_for_event failed for event %s", event_id)
             return False
 
     def on_event(self, event: dict) -> None:

@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
 
 from .db import Database, new_id, now
+
+log = logging.getLogger("ayana.alertmanager")
 
 MAX_ALERTS_PER_HOOK = 200
 
@@ -317,7 +320,7 @@ class AlertIngest:
                 if before.get("status") == "open" and after.get("status") == "resolved":
                     self._notify_incident(ep["incident_id"], "resolved", episode_id=episode_id)
         except Exception:
-            pass
+            log.exception("sync incident failed for episode %s", episode_id)
 
     def _quiet_elapsed(self, inc_id: str, *, episode_id: str = "", window_sec: float = 3600.0) -> bool:
         """事件安静超过 window 后，再次并入告警才值得推。"""
@@ -352,7 +355,7 @@ class AlertIngest:
             body = fmt_incident_open(inc, at=now(), refire=True)
             self._notifier.enqueue_for_event(ev_id, body=body, typ="reopened")
         except Exception:
-            pass
+            log.exception("notify refire failed for incident %s", inc_id)
 
     def _notify_incident(self, inc_id: str, typ: str, *, episode_id: str = "") -> None:
         """以生命周期 Event 为源建立通知义务（幂等 ev:<id>）。"""
@@ -386,7 +389,7 @@ class AlertIngest:
                 )
             self._notifier.enqueue_for_event(ev["id"], body=body, typ=typ)
         except Exception:
-            pass
+            log.exception("notify incident failed for %s (%s)", inc_id, typ)
 
     def _upsert_episode_from_alert(
         self,

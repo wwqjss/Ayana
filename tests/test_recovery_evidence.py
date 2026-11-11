@@ -9,8 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from ayana.alertmanager import AlertIngest
 from ayana.db import Database, now
 from ayana.incidents import IncidentService
+from ayana.notify import Notifier
+from ayana.notify_channels import ChannelStore
 from ayana.prom import PromClient
 from ayana.ops_loop import (
     MAX_PREFLIGHT_BLOCKS,
@@ -337,6 +340,82 @@ class PreflightBudgetTests(unittest.TestCase):
         self.assertFalse(close_recovered(self.db, "inc1", generation=int(db_gen) + 5))
         st = self.loop._state("inc1")
         self.assertNotEqual(st["status"], "done")
+
+
+class TimeoutEscalationTests(unittest.IsolatedAsyncioTestCase):
+    """缺证据超时 → need_human → agent_escalated → 通知送达渠道出口。
+
+    人工兜底链路的端到端验收：事件落库不等于送达，
+    必须验证 outbox → flush → 渠道 send（企微/QQ 出口边界）。
+    """
+
+    def make(self):
+        tmp, db, incidents, prom, loop = make_env("none")
+        self.addCleanup(close_env, tmp, db)
+        db.event("incident_opened", "测试事件", incident_id="inc1",
+                 payload={"episode_id": "ep1", "alertname": "TargetDown"})
+        store = ChannelStore(db, master_key="test-notify-key" * 3)
+        sent = []
+
+        async def _send(channel_id, body, target=""):
+            sent.append({"channel_id": channel_id, "target": target, "body": body})
+            return True, ""
+
+        store.send = _send
+        notifier = Notifier(db)
+        notifier.set_channel_store(store)
+        incidents.notifier = notifier
+        store.create(name="值班", kind="qq", config={"target": "user:admin"}, enabled=True)
+        ingest = AlertIngest(db, incidents=incidents, notifier=notifier)
+        return db, incidents, notifier, ingest, sent
+
+    async def test_missing_evidence_times_out_escalates_and_notifies(self):
+        db, incidents, notifier, ingest, sent = self.make()
+        with patch.object(IncidentService, "RECOVERY_EVIDENCE_TIMEOUT_SEC", 0):
+            ingest._sync_incident("ep1")  # 告警已恢复但缺证据 → 记录等待
+            ingest._sync_incident("ep1")  # 超时 → 转人工 + 通知
+
+        inc = db.query_one(
+            "SELECT status,stage,need_human,need_human_reason FROM incidents WHERE id='inc1'")
+        self.assertEqual(inc["status"], "open")
+        self.assertEqual(inc["need_human"], 1)
+        self.assertEqual(inc["stage"], "need_human")
+        self.assertIn("recovery_evidence_timeout", inc["need_human_reason"] or "")
+
+        # 等待事件只记一次（防回归：曾每分钟刷一条）
+        n_await = db.query_one(
+            "SELECT COUNT(*) AS n FROM events WHERE incident_id='inc1'"
+            " AND type='recovery_claim_awaiting_evidence'")["n"]
+        self.assertEqual(n_await, 1)
+
+        ev = db.query_one(
+            "SELECT payload_json FROM events WHERE incident_id='inc1' AND type='agent_escalated'")
+        self.assertIsNotNone(ev, "超时必须产生 agent_escalated 事件")
+        self.assertIn("recovery_evidence_timeout", ev["payload_json"])
+
+        rows = [dict(r) for r in db.query(
+            "SELECT * FROM notification_outbox WHERE state='pending'")]
+        self.assertTrue(rows, "agent_escalated 必须建立通知义务（outbox）")
+        self.assertTrue(any("恢复证据缺失超时" in (r["body"] or "") for r in rows))
+
+        # 送达通知出口：outbox → flush → 渠道 send
+        sent_n = await notifier.flush()
+        self.assertGreaterEqual(sent_n, 1)
+        self.assertTrue(sent, "通知必须实际到达渠道 send 出口（企微/QQ 出口边界）")
+        self.assertTrue(any("恢复证据缺失超时" in s["body"] for s in sent))
+        self.assertGreaterEqual(
+            db.query_one(
+                "SELECT COUNT(*) AS n FROM notification_outbox WHERE state='sent'")["n"], 1)
+
+    async def test_escalation_fires_once_after_need_human(self):
+        db, incidents, notifier, ingest, sent = self.make()
+        with patch.object(IncidentService, "RECOVERY_EVIDENCE_TIMEOUT_SEC", 0):
+            ingest._sync_incident("ep1")
+            ingest._sync_incident("ep1")
+            ingest._sync_incident("ep1")  # 已转人工，不得重复升级
+        n = db.query_one(
+            "SELECT COUNT(*) AS n FROM events WHERE incident_id='inc1' AND type='agent_escalated'")["n"]
+        self.assertEqual(n, 1)
 
 
 if __name__ == "__main__":
