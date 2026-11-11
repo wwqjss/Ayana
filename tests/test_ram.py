@@ -153,9 +153,26 @@ class RamAccessTests(unittest.TestCase):
             "ram_access_key_id": "AKID",
             "ram_access_key_secret": "SECRET",
         }, self.db)
-        self.assertIsNotNone(ram.client)
-        self.assertEqual(ram.note, "n")
-        self.assertFalse(RamAccess.from_config({"ram": {"enabled": False}}, self.db).enabled)
+        s = ram.settings()
+        self.assertEqual(s["note"], "n")
+        self.assertEqual(s["access_key_id"], "AKID")
+        self.assertIsNotNone(ram._get_client())
+        self.assertFalse(RamAccess.from_config({"ram": {"enabled": False}}, self.db).settings()["enabled"])
+
+    def test_meta_overrides_cfg_like_settings_page(self):
+        # Web 设置页写 meta，运行态覆盖 config.json（与 llm_* 同优先级）
+        ram = RamAccess.from_config({"ram": {"enabled": False, "note": "cfg-note"}}, self.db)
+        self.assertFalse(ram.settings()["enabled"])
+        for k, v in (("ram_enabled", "1"), ("ram_note", "从设置页写入"),
+                     ("ram_allow", '["ecs:RebootInstance"]'), ("ram_region", "cn-beijing"),
+                     ("ram_access_key_id", "AK2"), ("ram_access_key_secret", "SK2")):
+            self.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (k, v))
+        s = ram.settings()
+        self.assertTrue(s["enabled"])
+        self.assertEqual(s["note"], "从设置页写入")
+        self.assertEqual(s["allow"], ("ecs:RebootInstance",))
+        self.assertEqual(s["region"], "cn-beijing")
+        self.assertEqual(ram.effective_actions(), ["ecs:RebootInstance"])
 
 
 if __name__ == "__main__":

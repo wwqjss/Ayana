@@ -136,8 +136,10 @@ class WebApp:
         mimo_events=None,
         agent_mode: str = "mimo",
         alertmanager_webhook_path: str = "/hooks/alertmanager",
+        cfg: dict | None = None,
     ):
         self.db = db
+        self.cfg = cfg or {}
         self.auth = auth
         self.incidents = incidents
         self.investigation = investigation
@@ -217,6 +219,7 @@ class WebApp:
         app.router.add_get("/api/settings/global", self.api_settings_global_get)
         app.router.add_post("/api/settings/global", self.api_settings_global_post)
         app.router.add_post("/api/settings/model/test", self.api_settings_model_test)
+        app.router.add_post("/api/settings/ram/probe", self.api_settings_ram_probe)
         app.router.add_get("/api/settings/prompts", self.api_settings_prompts_get)
         app.router.add_post("/api/settings/prompts", self.api_settings_prompts_save)
         app.router.add_post("/api/settings/prompts/restore", self.api_settings_prompts_restore)
@@ -1066,6 +1069,36 @@ class WebApp:
         return _json({"ok": ok, "saved": False,
                       "message": "连接成功，配置尚未保存。" if ok else "连接验证失败，请检查接口地址、模型和密钥。"}, 200 if ok else 502)
 
+    def _ram_service(self):
+        from .ram import RamAccess
+
+        return RamAccess.from_config(self.cfg, self.db)
+
+    def _ram_settings_view(self) -> dict:
+        ram = self._ram_service()
+        s = ram.settings()
+        return {
+            "ram_enabled": s["enabled"],
+            "ram_region": s["region"],
+            "ram_note": s["note"],
+            "ram_allow": list(s["allow"]),
+            "ram_access_key_set": bool(s["access_key_id"] and s["access_key_secret"]),
+            "ram_access_key_id_masked": self._mask_secret(s["access_key_id"]),
+            "ram_access_key_secret_masked": self._mask_secret(s["access_key_secret"]),
+            "ram_probe": ram.capabilities()["probe"],
+        }
+
+    async def api_settings_ram_probe(self, request: web.Request) -> web.Response:
+        """管理员显式跑接入探测；凭据错误原样返回，不静默。"""
+        sess = self._require_admin(request)
+        self._check_csrf(request, sess)
+        try:
+            result = self._ram_service().probe()
+        except Exception as exc:  # noqa: BLE001 — RamError 等转为可读错误
+            return _json({"ok": False, "error": getattr(exc, "code", "probe_failed"),
+                          "message": str(exc)[:200]}, 400)
+        return _json({"ok": True, "probe": result, **self._ram_settings_view()})
+
     async def api_settings_global_get(self, request: web.Request) -> web.Response:
         sess = self._require_admin(request)
         llm = getattr(self, "llm", None)
@@ -1084,11 +1117,12 @@ class WebApp:
                 "alertmanager_url": am_url,
                 "prometheus_ok": prom_ok,
                 "prometheus_error": prom_err,
+                **self._ram_settings_view(),
             }
         )
 
     async def api_settings_global_post(self, request: web.Request) -> web.Response:
-        """全局设置：AI 模型 / Prometheus。仅管理员；API Key 不回显。"""
+        """全局设置：AI 模型 / Prometheus / RAM 云管。仅管理员；API Key 不回显。"""
         sess = self._require_admin(request)
         self._check_csrf(request, sess)
         try:
@@ -1147,6 +1181,42 @@ class WebApp:
         if am_url:
             self._meta_set("alertmanager_url", am_url.rstrip("/"))
 
+        ram_updates = {}
+        if any(k.startswith("ram_") for k in body):
+            if "ram_enabled" in body:
+                if not isinstance(body.get("ram_enabled"), bool):
+                    return _json({"ok": False, "error": "bad_ram_enabled", "message": "ram_enabled 必须是布尔"}, 400)
+                ram_updates["ram_enabled"] = "1" if body["ram_enabled"] else "0"
+            if "ram_region" in body:
+                region = str(body.get("ram_region") or "").strip()
+                if region and not re.fullmatch(r"[a-z0-9-]{1,32}", region):
+                    return _json({"ok": False, "error": "bad_ram_region", "message": "region 格式不正确"}, 400)
+                ram_updates["ram_region"] = region
+            if "ram_note" in body:
+                note = str(body.get("ram_note") or "")
+                if len(note) > 500:
+                    return _json({"ok": False, "error": "bad_ram_note", "message": "备注最长 500 字符"}, 400)
+                ram_updates["ram_note"] = note
+            if "ram_allow" in body:
+                allow = body.get("ram_allow")
+                if not isinstance(allow, list) or len(allow) > 100 or any(
+                    not isinstance(a, str) or not re.fullmatch(r"[A-Za-z0-9_-]+:[A-Za-z0-9_-]+", a.strip())
+                    for a in allow
+                ):
+                    return _json({"ok": False, "error": "bad_ram_allow",
+                                  "message": "allow 需为动作清单，如 ecs:RebootInstance"}, 400)
+                ram_updates["ram_allow"] = json.dumps([a.strip() for a in allow], ensure_ascii=False)
+            for secret_key in ("ram_access_key_id", "ram_access_key_secret"):
+                if secret_key in body:
+                    value = str(body.get(secret_key) or "").strip()
+                    if value:
+                        if len(value) > 256:
+                            return _json({"ok": False, "error": "bad_ram_key", "message": "凭据过长"}, 400)
+                        ram_updates[secret_key] = value
+            if ram_updates:
+                for key, value in ram_updates.items():
+                    self._meta_set(key, value)
+
         self._apply_llm_settings(llm_base, llm_model, llm_key if isinstance(llm_key, str) else None)
         self.db.audit(
             "web_user",
@@ -1157,6 +1227,7 @@ class WebApp:
                 "llm_model": bool(llm_model),
                 "llm_api_key": bool(isinstance(llm_key, str) and llm_key.strip()),
                 "prometheus_url": bool(prom_url),
+                "ram": bool(ram_updates),
             },
         )
         prom_ok, prom_err = await self._probe_prometheus()
@@ -1172,6 +1243,7 @@ class WebApp:
                 "alertmanager_url": am_url or self._meta_get("alertmanager_url"),
                 "prometheus_ok": prom_ok,
                 "prometheus_error": prom_err,
+                **self._ram_settings_view(),
             }
         )
 

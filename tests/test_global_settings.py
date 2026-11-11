@@ -1,4 +1,4 @@
-﻿"""全局设置与一键接入 Prometheus 前置检查。"""
+"""全局设置与一键接入 Prometheus 前置检查。"""
 from __future__ import annotations
 
 import json
@@ -127,6 +127,45 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(resp.text)
         self.assertFalse(data["prometheus_ok"])
         self.assertIn("Prometheus", data["prometheus_hint"])
+
+    async def test_ram_settings_round_trip_masks_secrets(self):
+        resp = await self.webapp.api_settings_global_post(
+            self._req({
+                "ram_enabled": True,
+                "ram_region": "cn-hangzhou",
+                "ram_note": "ECS 只读 + 重启",
+                "ram_allow": ["ecs:RebootInstance"],
+                "ram_access_key_id": "LTAI-example-id",
+                "ram_access_key_secret": "super-secret-value",
+            })
+        )
+        data = json.loads(resp.text)
+        self.assertTrue(data["ok"], data)
+        self.assertTrue(data["ram_enabled"])
+        self.assertEqual(data["ram_note"], "ECS 只读 + 重启")
+        self.assertEqual(data["ram_allow"], ["ecs:RebootInstance"])
+        self.assertTrue(data["ram_access_key_set"])
+        blob = json.dumps(data)
+        self.assertNotIn("super-secret-value", blob)
+        self.assertNotIn("LTAI-example-id", blob)
+        # 空凭据字段保留已保存值
+        resp = await self.webapp.api_settings_global_post(self._req({"ram_note": "改备注"}))
+        data = json.loads(resp.text)
+        self.assertTrue(data["ok"], data)
+        self.assertTrue(data["ram_access_key_set"])
+        self.assertEqual(data["ram_note"], "改备注")
+
+    async def test_ram_allow_rejects_bad_entries(self):
+        resp = await self.webapp.api_settings_global_post(self._req({"ram_allow": ["drop table"]}))
+        data = json.loads(resp.text)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "bad_ram_allow")
+
+    async def test_ram_probe_endpoint_without_credentials(self):
+        resp = await self.webapp.api_settings_ram_probe(self._req({}, path="/api/settings/ram/probe"))
+        data = json.loads(resp.text)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "not_configured")
 
 
 if __name__ == "__main__":

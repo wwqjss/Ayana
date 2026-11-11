@@ -494,6 +494,7 @@ class App:
             static_dir=Path(__file__).resolve().parent / "static",
             version=VERSION,
             webhook_token=cfg.get("webhook_token") or "",
+            cfg=cfg,
             alert_ingest=self.alert_ingest,
             notifier=self.notifier,
             ssh_store=self.ssh_store,

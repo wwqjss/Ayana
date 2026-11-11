@@ -157,34 +157,89 @@ class AliyunRpcClient:
 
 
 class RamAccess:
-    """能力随授权伸缩的 RAM 面：声明（note/allow）+ 探测（校准）+ 门（清单外不放行）。"""
+    """能力随授权伸缩的 RAM 面：声明（note/allow）+ 探测（校准）+ 门（清单外不放行）。
 
-    def __init__(self, client: AliyunRpcClient | None, db: Database | None = None, *,
-                 note: str = "", allow: tuple[str, ...] = (), enabled: bool = True):
-        self.client = client
+    配置解析优先级（与 llm_* 一致）：DB meta（Web 设置页）> config.json > 构造默认。
+    """
+
+    META_KEYS = {
+        "enabled": "ram_enabled",
+        "region": "ram_region",
+        "note": "ram_note",
+        "allow": "ram_allow",
+        "access_key_id": "ram_access_key_id",
+        "access_key_secret": "ram_access_key_secret",
+    }
+
+    def __init__(self, client: AliyunRpcClient | None = None, db: Database | None = None, *,
+                 note: str = "", allow: tuple[str, ...] = (), enabled: bool = True,
+                 cfg: dict[str, Any] | None = None):
+        self._explicit_client = client
         self.db = db
-        self.note = note
-        self.allow = tuple(allow)
-        self.enabled = enabled
+        self.cfg = cfg or {}
+        self._def_note = note
+        self._def_allow = tuple(allow)
+        self._def_enabled = enabled
+        self._built: dict[tuple[str, str, str], AliyunRpcClient] = {}
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], db: Database | None = None) -> "RamAccess":
-        ram = cfg.get("ram") or {}
-        if not isinstance(ram, dict):
-            ram = {}
-        enabled = bool(ram.get("enabled"))
-        # 凭据走扁平 SECRET_KEYS（secrets.json / AYANA_* 环境变量），不放 config.json
-        ak = str(ram.get("access_key_id") or cfg.get("ram_access_key_id") or "")
-        sk = str(ram.get("access_key_secret") or cfg.get("ram_access_key_secret") or "")
-        client = None
-        if enabled and ak and sk:
-            client = AliyunRpcClient(ak, sk, region=str(ram.get("region") or ""))
-        return cls(
-            client, db,
-            note=str(ram.get("note") or ""),
-            allow=tuple(str(a) for a in (ram.get("allow") or []) if str(a).strip()),
-            enabled=enabled,
-        )
+        # 配置面默认关闭：只有显式 enabled（config/meta）才启用
+        return cls(None, db, cfg=cfg, enabled=False)
+
+    # ---- 配置解析 ----
+
+    def _meta_value(self, meta_key: str) -> str | None:
+        if not self.db:
+            return None
+        row = self.db.query_one("SELECT value FROM meta WHERE key=?", (meta_key,))
+        return None if row is None else str(row["value"] or "")
+
+    def settings(self) -> dict[str, Any]:
+        ram = self.cfg.get("ram") if isinstance(self.cfg.get("ram"), dict) else {}
+
+        def pick(meta_key: str, fallback: Any) -> Any:
+            v = self._meta_value(meta_key)
+            return fallback if v is None else v
+
+        enabled_raw = pick(self.META_KEYS["enabled"], None)
+        if enabled_raw is not None:
+            enabled = enabled_raw.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            enabled = bool(ram.get("enabled", self._def_enabled))
+        allow_raw = pick(self.META_KEYS["allow"], None)
+        if allow_raw is not None:
+            try:
+                allow = tuple(str(a) for a in json.loads(allow_raw or "[]") if str(a).strip())
+            except (TypeError, ValueError):
+                allow = ()
+        else:
+            allow = tuple(str(a) for a in (ram.get("allow") or self._def_allow) if str(a).strip())
+        # 凭据扁平 SECRET_KEYS 兜底（secrets.json / AYANA_* 环境变量）
+        ak = pick(self.META_KEYS["access_key_id"],
+                  str(ram.get("access_key_id") or self.cfg.get("ram_access_key_id") or ""))
+        sk = pick(self.META_KEYS["access_key_secret"],
+                  str(ram.get("access_key_secret") or self.cfg.get("ram_access_key_secret") or ""))
+        return {
+            "enabled": enabled,
+            "note": str(pick(self.META_KEYS["note"], ram.get("note", self._def_note)) or ""),
+            "region": str(pick(self.META_KEYS["region"], ram.get("region", "")) or ""),
+            "allow": allow,
+            "access_key_id": ak,
+            "access_key_secret": sk,
+        }
+
+    def _get_client(self) -> AliyunRpcClient | None:
+        if self._explicit_client is not None:
+            return self._explicit_client
+        s = self.settings()
+        ak, sk, region = s["access_key_id"], s["access_key_secret"], s["region"]
+        if not ak or not sk:
+            return None
+        key = (ak, sk, region)
+        if key not in self._built:
+            self._built = {key: AliyunRpcClient(ak, sk, region=region)}
+        return self._built[key]
 
     # ---- 能力面 ----
 
@@ -199,17 +254,19 @@ class RamAccess:
         return data if isinstance(data, dict) else {}
 
     def effective_actions(self) -> list[str]:
-        if self.allow:
-            return list(self.allow)
+        s = self.settings()
+        if s["allow"]:
+            return list(s["allow"])
         probe = self._probe_result()
         return list(probe.get("allowed") or [])
 
     def capabilities(self) -> dict[str, Any]:
+        s = self.settings()
         probe = self._probe_result()
         return {
-            "enabled": self.enabled and self.client is not None,
-            "note": self.note,
-            "declared_allow": list(self.allow),
+            "enabled": bool(s["enabled"] and self._get_client() is not None),
+            "note": s["note"],
+            "declared_allow": list(s["allow"]),
             "effective_actions": self.effective_actions(),
             "probe": {
                 "allowed": list(probe.get("allowed") or []),
@@ -220,14 +277,15 @@ class RamAccess:
 
     def probe(self) -> dict[str, Any]:
         """接入探测：跑一遍固定只读清单，落库当校准事实。"""
-        if not self.client:
+        client = self._get_client()
+        if not client:
             raise RamError("not_configured", "RAM 凭据未配置")
         allowed: list[str] = []
         denied: list[str] = []
         errors: dict[str, str] = {}
         for act in READ_PROBE_ACTIONS:
             try:
-                self.client.request(act.product, act.version, act.action, {"PageSize": 1})
+                client.request(act.product, act.version, act.action, {"PageSize": 1})
                 allowed.append(act.key)
             except RamError as exc:
                 if exc.code == "denied":
@@ -251,7 +309,9 @@ class RamAccess:
 
     def call(self, product: str, action: str, params: dict[str, Any] | None = None, *,
              version: str = "", readonly_ctx: bool = False) -> dict[str, Any]:
-        if not self.enabled or not self.client:
+        s = self.settings()
+        client = self._get_client()
+        if not s["enabled"] or not client:
             raise RamError("not_configured", "RAM 未启用或缺凭据")
         key = f"{product}:{action}"
         effective = self.effective_actions()
@@ -259,7 +319,7 @@ class RamAccess:
             raise RamError(
                 "not_in_capabilities",
                 f"{key} 不在能力清单内，不执行",
-                {"effective_actions": effective, "note": self.note},
+                {"effective_actions": effective, "note": s["note"]},
             )
         if readonly_ctx and key not in {a.key for a in READ_PROBE_ACTIONS}:
             raise RamError("readonly_rejects_write",
@@ -269,5 +329,5 @@ class RamAccess:
         if not ver:
             raise RamError("unknown_product", f"未知产品 {product}，请显式给 version",
                            {"product": product})
-        data = self.client.request(product, ver, action, params)
+        data = client.request(product, ver, action, params)
         return {"ok": True, "action": key, "data": data}
