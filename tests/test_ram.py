@@ -132,6 +132,45 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "network")
 
 
+class EndpointTests(unittest.TestCase):
+    def registry_fetch(self, payload):
+        body = json.dumps({"code": 0, "data": payload}).encode()
+
+        def fetch(url):
+            return (200, body) if "endpoints.json" in url else (200, b"{}")
+        return fetch
+
+    def test_registry_host_used_when_product_prefix_differs(self):
+        # swas-open 的端点主机是 swas.<region>.aliyuncs.com，不能按产品码猜
+        fetch = self.registry_fetch({"type": "regional", "endpoints": [
+            {"regionId": "cn-hongkong", "public": "swas.cn-hongkong.aliyuncs.com"},
+            {"regionId": "cn-hangzhou", "public": "swas.cn-hangzhou.aliyuncs.com"},
+        ]})
+        client = AliyunRpcClient("AK", "SK", region="cn-hongkong", fetch=fetch)
+        self.assertEqual(client.endpoint_host("swas-open"), "swas.cn-hongkong.aliyuncs.com")
+        url = client.build_url("swas-open", "2020-06-01", "ListInstances")
+        self.assertTrue(url.startswith("https://swas.cn-hongkong.aliyuncs.com/?"), url)
+
+    def test_template_fallback_when_registry_unavailable(self):
+        def fetch(url):
+            return (500, b"") if "endpoints.json" in url else (200, b"{}")
+        client = AliyunRpcClient("AK", "SK", region="cn-beijing", fetch=fetch)
+        self.assertEqual(client.endpoint_host("ecs"), "ecs.cn-beijing.aliyuncs.com")
+
+    def test_registry_lookup_cached_per_product_region(self):
+        calls = []
+        base = self.registry_fetch({"type": "regional", "endpoints": [
+            {"regionId": "cn-hangzhou", "public": "swas.cn-hangzhou.aliyuncs.com"}]})
+
+        def fetch(url):
+            calls.append(url)
+            return base(url)
+        client = AliyunRpcClient("AK", "SK", region="cn-hangzhou", fetch=fetch)
+        client.build_url("swas-open", "2020-06-01", "A")
+        client.build_url("swas-open", "2020-06-01", "B")
+        self.assertEqual(len([u for u in calls if "endpoints.json" in u]), 1)
+
+
 class ConnectionTestTests(unittest.TestCase):
     def base_entry(self, **overrides):
         entry = {
@@ -235,7 +274,8 @@ class RamAccessTests(unittest.TestCase):
             ram.call("swas-open", "RebootInstance", {}, connection="ecs 账户")
         self.assertEqual(cm.exception.code, "not_in_capabilities")
         self.assertTrue(ram.call("swas-open", "RebootInstance", {}, connection="swas 账户")["ok"])
-        self.assertEqual(len(fetch.calls), 2, "清单外不得发请求")
+        api_calls = [u for u in fetch.calls if "Action=" in u]
+        self.assertEqual(len(api_calls), 2, "清单外不得发请求")
 
     def test_readonly_ctx_rejects_write_actions(self):
         ram, _ = self.access(self.entry("t", policies=[AGENT_QLY_POLICY]))

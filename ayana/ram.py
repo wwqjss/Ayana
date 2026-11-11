@@ -151,6 +151,43 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# 官方公开端点注册表（免鉴权）：产品码与端点主机名不一定同名
+# （如 swas-open 的端点是 swas.<region>.aliyuncs.com），不能按 {product}.aliyuncs.com 猜。
+ENDPOINT_REGISTRY_URL = "https://api.aliyun.com/meta/v1/products/{code}/endpoints.json"
+
+
+def fetch_endpoint_registry(product: str, *,
+                            fetch: Callable[[str], tuple[int, bytes]] | None = None) -> dict[str, Any]:
+    """解析官方端点注册表 → {by_region, regions, central}；失败返回 {}。"""
+    url = ENDPOINT_REGISTRY_URL.format(code=(product or "").lower())
+    try:
+        if fetch is not None:
+            status, body = fetch(url)
+        else:
+            status, body = AliyunRpcClient._http(url)
+        if status >= 400:
+            return {}
+        text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else str(body or "")
+        data = json.loads(text or "{}")
+    except Exception:  # noqa: BLE001 — 注册表不可用时退回模板
+        return {}
+    payload = (data or {}).get("data") or {}
+    by_region: dict[str, str] = {}
+    regions: list[str] = []
+    for e in payload.get("endpoints") or []:
+        if not isinstance(e, dict):
+            continue
+        host = str(e.get("public") or e.get("endpoint") or "")
+        rid = str(e.get("regionId") or "")
+        if host and rid and rid not in by_region:
+            by_region[rid] = host
+            regions.append(rid)
+    central = ""
+    if not by_region:
+        central = str(payload.get("endpoint") or payload.get("public") or "")
+    return {"by_region": by_region, "regions": regions, "central": central}
+
+
 class AliyunRpcClient:
     """通用 RPC 签名客户端；fetch 可注入（测试替身）。"""
 
@@ -162,6 +199,7 @@ class AliyunRpcClient:
         self.region = region
         self.timeout = timeout
         self._fetch = fetch or self._http
+        self._endpoint_cache: dict[tuple[str, str], str] = {}
 
     @staticmethod
     def _http(url: str) -> tuple[int, bytes]:
@@ -170,6 +208,23 @@ class AliyunRpcClient:
                 return int(resp.status), resp.read()
         except urllib.error.HTTPError as e:
             return int(e.code), e.read()
+
+    def endpoint_host(self, product: str) -> str:
+        """端点主机：注册表优先，模板兜底。"""
+        key = (product, self.region)
+        if key in self._endpoint_cache:
+            return self._endpoint_cache[key]
+        info = fetch_endpoint_registry(product, fetch=self._fetch)
+        host = ""
+        if info:
+            host = info["by_region"].get(self.region) or info.get("central") or ""
+            if not host and info["by_region"] and not self.region:
+                host = next(iter(info["by_region"].values()))
+        if not host:
+            product = (product or "").lower()
+            host = f"{product}.{self.region}.aliyuncs.com" if self.region else f"{product}.aliyuncs.com"
+        self._endpoint_cache[key] = host
+        return host
 
     def build_url(self, product: str, version: str, action: str,
                   params: dict[str, Any] | None = None) -> str:
@@ -189,7 +244,7 @@ class AliyunRpcClient:
             if v is not None:
                 query[str(k)] = v
         query["Signature"] = sign(self.access_key_secret, query)
-        return f"https://{product}.aliyuncs.com/?{urllib.parse.urlencode(query)}"
+        return f"https://{self.endpoint_host(product)}/?{urllib.parse.urlencode(query)}"
 
     def request(self, product: str, version: str, action: str,
                 params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -306,11 +361,11 @@ def run_connection_test(entry: dict[str, Any], *,
                     result["region_used"] = regions[0]
                 break
         except RamError as exc:
-            if exc.code == "denied":
-                result["credential_ok"] = True  # 签名通过，只是没授权该动作
-            elif exc.code in ("auth_failed", "network"):
+            if exc.code in ("auth_failed", "network"):
                 result["auth_error"] = exc.message
                 raise
+            # denied / api_error 均说明请求已通过签名与鉴权栈
+            result["credential_ok"] = True
     if not result["credential_ok"]:
         raise RamError("auth_failed", "凭据校验未通过")
 
