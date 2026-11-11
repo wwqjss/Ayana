@@ -31,6 +31,7 @@ LIFECYCLE_TYPES = (
     "agent_escalated",
     "autonomy_notice",
     "lite_duty_finished",
+    "irreversible_write_notice",
 )
 
 
@@ -347,6 +348,42 @@ class Notifier:
             return self._enqueue_plan(event_id, body, self._event_plan(event_id, establish=True))
         except Exception:
             return False
+
+    def on_event(self, event: dict) -> None:
+        """兼容旧式直接推送调用（ops_loop / exec_facts 等）。
+
+        旧调用方传 ``{"type","incident_id","title","payload_json"}`` 字典而非事件 id。
+        ``need_human`` 映射为 ``agent_escalated``（LIFECYCLE_TYPES 白名单内），
+        确保 outbox 补偿也能派发。事件已由调用方落库时优先复用，避免重复时间线。
+        """
+        typ = str(event.get("type") or "")
+        incident_id = str(event.get("incident_id") or "")
+        try:
+            payload = json.loads(event.get("payload_json") or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        body = str(payload.get("body") or event.get("title") or "")
+        if not body:
+            return
+        notify_typ = "agent_escalated" if typ == "need_human" else typ
+        if "body" not in payload:
+            payload["body"] = body
+        if "generation" not in payload and incident_id:
+            inc = self.db.query_one(
+                "SELECT generation FROM incidents WHERE id=?", (incident_id,)
+            )
+            if inc:
+                payload["generation"] = int(inc["generation"] or 1)
+        event_id = self.db.event(
+            notify_typ,
+            str(event.get("title") or ""),
+            incident_id=incident_id,
+            payload=payload,
+        )
+        if event_id:
+            self.enqueue_for_event(event_id, body=body, typ=notify_typ)
 
     def _fallback_body(self, r: dict) -> str:
         """事件没带 body 时的人类可读兜底（禁止再吐 event_type + 内部 ID）。"""

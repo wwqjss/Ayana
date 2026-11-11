@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,8 +150,9 @@ def announce_irreversible(db: Any, notifier: Any, *, asset_id: str, command: Any
                           action_id: str = "", incident_id: str = "") -> None:
     """尽可能提前通知：时间线落事件，通知器可用时推送；失败不影响执行。"""
     detail = (command if isinstance(command, str) else " ".join(str(x) for x in command or []))[:300]
+    event_id = None
     try:
-        db.event(
+        event_id = db.event(
             "irreversible_write_notice",
             f"即将执行不可逆操作 @ {asset_id}",
             incident_id=incident_id or "",
@@ -161,18 +161,13 @@ def announce_irreversible(db: Any, notifier: Any, *, asset_id: str, command: Any
         )
     except Exception:  # noqa: BLE001
         pass
-    if notifier is not None:
+    if notifier is not None and event_id:
         try:
-            notifier.on_event({
-                "type": "irreversible_write_notice",
-                "incident_id": incident_id or "",
-                "title": f"即将执行不可逆操作 @ {asset_id}",
-                "payload_json": json.dumps(
-                    {"asset_id": asset_id, "command": detail, "action_id": action_id,
-                     "note": "提前通知非审批，不阻断执行"},
-                    ensure_ascii=False,
-                ),
-            })
+            notifier.enqueue_for_event(
+                event_id,
+                body=f"即将执行不可逆操作 @ {asset_id}\n命令: {detail}",
+                typ="irreversible_write_notice",
+            )
         except Exception:  # noqa: BLE001
             pass
 

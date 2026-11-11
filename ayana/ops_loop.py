@@ -166,30 +166,35 @@ class OpsLoop:
         return out
 
     def escalate(self, incident_id: str, *, reason: str, detail: Any = None) -> dict[str, Any]:
-        """转人工：记 need_human、写事件、通知。"""
+        """转人工：记 need_human、写 agent_escalated 事件、发通知。"""
         self._state(incident_id)  # 确保状态行存在
         if self.incidents:
             try:
                 self.incidents.set_need_human(incident_id, reason)
             except Exception as e:  # noqa: BLE001
                 log.warning("set_need_human failed: %s", e)
-        self.db.event(
-            "need_human",
-            f"ops_loop:{reason}",
+        inc = dict(self.db.query_one("SELECT * FROM incidents WHERE id=?", (incident_id,)) or {})
+        try:
+            from .fmt import fmt_escalate
+
+            body = fmt_escalate(inc, reason)
+        except Exception:  # noqa: BLE001
+            body = f"需要你处理\n{inc.get('title') or incident_id}\n原因: {reason}"
+        event_id = self.db.event(
+            "agent_escalated",
+            f"escalate: {reason}",
             incident_id=incident_id,
-            payload={"reason": reason, "detail": detail or {}},
+            payload={
+                "reason": reason,
+                "detail": detail or {},
+                "body": body,
+                "generation": int(inc.get("generation") or 1),
+            },
         )
         self._save(incident_id, status="need_human", stop_reason=reason)
-        if self.notifier:
+        if self.notifier and event_id:
             try:
-                self.notifier.on_event(
-                    {
-                        "type": "need_human",
-                        "incident_id": incident_id,
-                        "title": f"ops_loop 转人工: {reason}",
-                        "payload_json": json.dumps({"reason": reason}, ensure_ascii=False),
-                    }
-                )
+                self.notifier.enqueue_for_event(event_id, body=body, typ="agent_escalated")
             except Exception as e:  # noqa: BLE001
                 log.warning("notify failed: %s", e)
         return {"ok": True, "need_human": True, "reason": reason}

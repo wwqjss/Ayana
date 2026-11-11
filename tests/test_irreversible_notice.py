@@ -93,7 +93,7 @@ class NoticeTests(unittest.TestCase):
     def test_announce_pushes_when_notifier_available(self):
         notifier = MagicMock()
         announce_irreversible(self.db, notifier, asset_id="nerv", command="reboot")
-        notifier.on_event.assert_called_once()
+        notifier.enqueue_for_event.assert_called_once()
 
     def test_irreversible_write_still_executes(self):
         # host_exec 写通道：通知已落时间线，但绝不阻断执行（通知非审批）
