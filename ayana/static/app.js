@@ -201,6 +201,9 @@ const ZH = {
   PrometheusNotConnectedToAlertmanager: "Prometheus 未连接告警",
   DiskUsageHigh: "磁盘使用率过高",
   MemoryLow: "可用内存不足",
+  // need_human 原因码
+  recovery_evidence_timeout: "恢复证据缺失超时",
+  manual_review: "人工复核",
 };
 
 function zh(s) {
@@ -1243,7 +1246,7 @@ async function renderOverview() {
           el("div", { class: "ov-row-icon", text: "⚠", style: "color:var(--warn)" }),
           el("div", { class: "ov-row-main" }, [
             el("div", { class: "ov-row-title", text: zh(i.title || "") }),
-            el("div", { class: "ov-row-sub", text: "待调查 · 未关联当前工单" + (i.need_human_reason ? " · " + zh(i.need_human_reason) : "") }),
+            el("div", { class: "ov-row-sub", text: zh(i.stage || "pending") + (i.need_human_reason ? " · " + zh(i.need_human_reason) : "") }),
           ]),
           badge("需人工", "bad"),
         ]));
