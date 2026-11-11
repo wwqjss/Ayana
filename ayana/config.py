@@ -75,6 +75,15 @@ DEFAULTS: dict[str, Any] = {
     "runbook_rules": [],
     # 节点标识（watch_ping 等场景），默认取 hostname
     "node_name": "",
+    # 阿里云 RAM 云管接入（可选）：边界=所授 RAM 策略；凭据走 secrets.json
+    # note=操作者声明的权限备注；allow=显式动作白名单（如 ecs:RebootInstance），
+    # 空则用接入探测到的只读清单；探测只读、写动作靠 allow 声明后经审批执行
+    "ram": {
+        "enabled": False,
+        "region": "",
+        "note": "",
+        "allow": [],
+    },
 }
 
 # 秘密键：优先环境变量 AYANA_<KEY>，其次 secrets.json
@@ -91,6 +100,8 @@ SECRET_KEYS = (
     "llm_api_key",
     "llm_base_url",
     "llm_model",
+    "ram_access_key_id",
+    "ram_access_key_secret",
 )
 
 

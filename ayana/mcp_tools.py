@@ -64,6 +64,7 @@ class OpsContext:
     ops_loop: Any = None
     constraints: Any = None
     checks: Any = None
+    ram: Any = None
     managed_context: bool = False
 
 
@@ -395,6 +396,54 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "required": ["id"],
         },
     },
+    {
+        "name": "ram.capabilities",
+        "description": (
+            "查看 RAM 云管能力面：操作者声明的权限备注（note）+ 接入探测校准出的有效动作清单。"
+            "只在清单内行动；清单外的动作不要尝试。probe=true 时先跑一遍只读探测校准清单。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "probe": {"type": "boolean", "description": "先执行接入探测再返回"},
+            },
+        },
+    },
+    {
+        "name": "ram.query",
+        "description": (
+            "调用阿里云 OpenAPI（诊断入口）。product=ecs/vpc/rds/cms/ram 等，action 如 DescribeInstances。"
+            "权限=RAM 策略∩能力清单；无权限直接返回 denied，不重试、不改参绕过。"
+            "只读上下文仅允许接入探测清单内的只读动作。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "product": {"type": "string", "description": "产品码，如 ecs"},
+                "action": {"type": "string", "description": "API 动作名，如 DescribeInstances"},
+                "params": {"type": "object", "description": "业务参数"},
+                "version": {"type": "string", "description": "API 版本，缺省按产品推断"},
+            },
+            "required": ["product", "action"],
+        },
+    },
+    {
+        "name": "ram.exec",
+        "description": (
+            "调用阿里云 OpenAPI 的变更类动作（写）。动作须在 ram.allow 声明且 RAM 策略放行；"
+            "经写台账 claim→执行→核销留痕，失败不盲目重试。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "product": {"type": "string", "description": "产品码，如 ecs"},
+                "action": {"type": "string", "description": "API 动作名，如 RebootInstance"},
+                "params": {"type": "object", "description": "业务参数"},
+                "version": {"type": "string", "description": "API 版本，缺省按产品推断"},
+            },
+            "required": ["product", "action"],
+        },
+    },
 ]
 
 
@@ -402,6 +451,7 @@ _MANAGED_MUTATIONS = frozenset({
     "incident.note", "incident.close", "knowledge.upsert", "session.remote",
     "config.prom_target_add", "config.prom_target_update", "config.prom_target_delete",
     "config.check_add", "config.check_update", "config.check_delete",
+    "ram.exec",
 })
 
 
@@ -505,6 +555,9 @@ class OpsTools:
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
             "host.exec": self.host_exec,
             "metrics.query": self.metrics_query,
+            "ram.capabilities": self.ram_capabilities,
+            "ram.query": self.ram_query,
+            "ram.exec": self.ram_exec,
             "incident.list": self.incident_list,
             "incident.get": self.incident_get,
             "incident.note": self.incident_note,
@@ -585,6 +638,50 @@ class OpsTools:
                           observed_result=True)
         self._audit_write("", name, "success" if out.get("ok", True) else "failed", sid)
         return out
+
+    # ---- ram（云管：能力随授权伸缩，清单外不撞不重试）----
+
+    def _ram(self):
+        ram = getattr(self.ctx, "ram", None)
+        if ram is None:
+            raise McpToolError("not_configured", "RAM 接入未装配")
+        return ram
+
+    def _ram_call(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .ram import RamError
+
+        product = str(args.get("product") or "").strip()
+        action = str(args.get("action") or "").strip()
+        if not product or not action:
+            raise McpToolError("bad_request", "product 与 action 必填")
+        params = args.get("params") or {}
+        if not isinstance(params, dict):
+            raise McpToolError("bad_request", "params 必须是对象")
+        try:
+            return self._ram().call(
+                product, action, params,
+                version=str(args.get("version") or ""),
+                readonly_ctx=bool(getattr(self.ctx, "readonly", False)),
+            )
+        except RamError as e:
+            raise McpToolError(e.code, e.message, e.detail) from e
+
+    async def ram_capabilities(self, args: dict[str, Any]) -> dict[str, Any]:
+        ram = self._ram()
+        if args.get("probe"):
+            from .ram import RamError
+
+            try:
+                ram.probe()
+            except RamError as e:
+                raise McpToolError(e.code, e.message, e.detail) from e
+        return {"ok": True, **ram.capabilities()}
+
+    async def ram_query(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self._ram_call(args)
+
+    async def ram_exec(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self._ram_call(args)
 
     # ---- host ----
 

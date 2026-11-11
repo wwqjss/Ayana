@@ -37,6 +37,15 @@ SERVER_INFO = {"name": "ayana-mcp", "version": "0.1.0"}
 TURN_LIFECYCLE_CAPABILITY = "com.xiaomi.mimo/turn-lifecycle"
 
 
+def _build_ram(cfg: dict[str, Any], db: Any) -> Any:
+    try:
+        from .ram import RamAccess
+
+        return RamAccess.from_config(cfg, db)
+    except Exception:  # noqa: BLE001 — RAM 可选装配，缺配置不影响主链路
+        return None
+
+
 def build_ops_context(cfg: dict[str, Any], *, environment_bindings: bool = True) -> OpsContext:
     """装配 MCP 最小服务面（与 App 共用模块，不拉起 Web/自治）。"""
     # Only the launching Ayana process sets this explicit same-instance binding.
@@ -103,6 +112,7 @@ def build_ops_context(cfg: dict[str, Any], *, environment_bindings: bool = True)
         ops_loop=ops_loop,
         constraints=constraints,
         checks=checks,
+        ram=_build_ram(cfg, db),
     )
 
 
