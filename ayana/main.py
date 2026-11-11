@@ -27,6 +27,7 @@ from .instance import acquire_single_instance_lock
 from .knowledge import KnowledgeBase, knowledge_root
 from .llm import make_llm
 from .notify import Notifier
+from .watchdog import Watchdog
 from .notify_channels import ChannelStore
 from .monitor import HostMonitor
 from .wecom_aibot import WeComAibotManager
@@ -390,6 +391,10 @@ class App:
         self.notifier = Notifier(self.db, default_target="")
         self.ops_loop.notifier = self.notifier
         self.incidents.notifier = self.notifier
+        self.watchdog = Watchdog(
+            self.db, self.incidents,
+            investigator=self.auto_investigator, notifier=self.notifier,
+        )
 
         self.alert_ingest = AlertIngest(self.db, incidents=self.incidents, notifier=self.notifier)
         self.notifier.set_default_target(
@@ -691,6 +696,7 @@ class App:
             self._bg_tasks.append(asyncio.create_task(self.auto_investigator.run_forever()))
         # Manual authorization expiry is independent of any investigation worker.
         self._bg_tasks.append(asyncio.create_task(self._bg_maintenance()))
+        self._bg_tasks.append(asyncio.create_task(self._bg_watchdog()))
 
         # 推送通道：QQ 走 OneBot；多渠道由 ChannelStore 路由
         async def _sender(target: str, body: str) -> bool:
@@ -1052,6 +1058,18 @@ class App:
                 log.exception("maintenance heartbeat failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=15)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _bg_watchdog(self) -> None:
+        """停滞工单巡检：无进展超过间隔即复核（证据门重踢 + 只读调查）。"""
+        while not self._stop.is_set():
+            try:
+                self.watchdog.sweep()
+            except Exception:
+                log.exception("watchdog sweep failed")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=60)
             except asyncio.TimeoutError:
                 pass
 

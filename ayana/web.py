@@ -2213,6 +2213,7 @@ class WebApp:
         allowed = {
             "archive_delay_sec",
             "ssh_default_group",
+            "watchdog_interval_sec",
         }
         changed = {}
         actor = sess.get("username") or "web"
@@ -2222,6 +2223,10 @@ class WebApp:
             if key == "archive_delay_sec":
                 if type(value) is not int or not 30 <= value <= 3600:
                     return _json({"ok": False, "error": "invalid_archive_delay", "field": key}, 400)
+                val = str(value)
+            elif key == "watchdog_interval_sec":
+                if type(value) is not int or not 300 <= value <= 86400:
+                    return _json({"ok": False, "error": "invalid_watchdog_interval", "field": key}, 400)
                 val = str(value)
             else:
                 if not isinstance(value, str) or not value or len(value) > 32:

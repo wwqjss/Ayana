@@ -96,6 +96,7 @@ class DutySessionManager:
         return {
             "archive_delay_sec": int(float(out.get("archive_delay_sec") or DEFAULT_ARCHIVE_DELAY_SEC)),
             "ssh_default_group": out.get("ssh_default_group", "") or "default",
+            "watchdog_interval_sec": int(float(out.get("watchdog_interval_sec") or 3600)),
         }
 
     def set_session_account_group(self, session_id: str, group: str, *, actor: str = "web") -> dict[str, Any]:
