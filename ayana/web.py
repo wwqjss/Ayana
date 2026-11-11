@@ -1075,17 +1075,22 @@ class WebApp:
 
     def _ram_settings_view(self) -> dict:
         ram = self._ram_service()
-        s = ram.settings()
-        return {
-            "ram_enabled": s["enabled"],
-            "ram_region": s["region"],
-            "ram_policies": s["policies"],
-            "ram_policy_errors": s["policy_errors"],
-            "ram_allow": list(s["allow"]),
-            "ram_access_key_set": bool(s["access_key_id"] and s["access_key_secret"]),
-            "ram_access_key_id_masked": self._mask_secret(s["access_key_id"]),
-            "ram_access_key_secret_masked": self._mask_secret(s["access_key_secret"]),
-        }
+        out = []
+        for c in ram.connections():
+            out.append({
+                "id": c["id"],
+                "name": c["name"],
+                "enabled": c["enabled"],
+                "region": c["region"],
+                "assets": c["assets"],
+                "policies": c["policies"],
+                "allow": c["allow"],
+                "policy_errors": c["policy_errors"],
+                "access_key_set": bool(c["access_key_id"] and c["access_key_secret"]),
+                "access_key_id_masked": self._mask_secret(c["access_key_id"]),
+                "access_key_secret_masked": self._mask_secret(c["access_key_secret"]),
+            })
+        return {"ram_connections": out}
 
     async def api_settings_global_get(self, request: web.Request) -> web.Response:
         sess = self._require_admin(request)
@@ -1169,41 +1174,61 @@ class WebApp:
         if am_url:
             self._meta_set("alertmanager_url", am_url.rstrip("/"))
 
-        ram_updates = {}
-        if any(k.startswith("ram_") for k in body):
-            if "ram_enabled" in body:
-                if not isinstance(body.get("ram_enabled"), bool):
-                    return _json({"ok": False, "error": "bad_ram_enabled", "message": "ram_enabled 必须是布尔"}, 400)
-                ram_updates["ram_enabled"] = "1" if body["ram_enabled"] else "0"
-            if "ram_region" in body:
-                region = str(body.get("ram_region") or "").strip()
+        ram_saved = False
+        if "ram_connections" in body:
+            conns = body.get("ram_connections")
+            if not isinstance(conns, list) or len(conns) > 20:
+                return _json({"ok": False, "error": "bad_ram_connections", "message": "接入列表格式不正确"}, 400)
+            from .db import new_id as _new_id
+            from .ram import parse_policy_documents
+
+            saved = {c["id"]: c for c in self._ram_service().connections()}
+            entries = []
+            for idx, raw in enumerate(conns):
+                if not isinstance(raw, dict):
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"第 {idx + 1} 条接入格式不正确"}, 400)
+                name = str(raw.get("name") or "").strip()
+                region = str(raw.get("region") or "").strip()
+                policies = raw.get("policies") or []
+                assets = raw.get("assets") or []
+                if not name or len(name) > 64:
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"第 {idx + 1} 条接入需填名称"}, 400)
                 if region and not re.fullmatch(r"[a-z0-9-]{1,32}", region):
-                    return _json({"ok": False, "error": "bad_ram_region", "message": "region 格式不正确"}, 400)
-                ram_updates["ram_region"] = region
-            if "ram_policies" in body:
-                policies = body.get("ram_policies")
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的 region 格式不正确"}, 400)
                 if not isinstance(policies, list) or len(policies) > 20 or any(
                     not isinstance(p, str) or len(p) > 20000 for p in policies
                 ):
-                    return _json({"ok": False, "error": "bad_ram_policies",
-                                  "message": "权限表需为策略源码列表"}, 400)
-                from .ram import parse_policy_documents
-
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的权限表格式不正确"}, 400)
                 parsed = parse_policy_documents([str(p) for p in policies])
                 if parsed["errors"]:
-                    return _json({"ok": False, "error": "bad_ram_policies",
-                                  "message": "；".join(parsed["errors"].values()), "detail": parsed["errors"]}, 400)
-                ram_updates["ram_policies"] = json.dumps([str(p) for p in policies], ensure_ascii=False)
-            for secret_key in ("ram_access_key_id", "ram_access_key_secret"):
-                if secret_key in body:
-                    value = str(body.get(secret_key) or "").strip()
-                    if value:
-                        if len(value) > 256:
-                            return _json({"ok": False, "error": "bad_ram_key", "message": "凭据过长"}, 400)
-                        ram_updates[secret_key] = value
-            if ram_updates:
-                for key, value in ram_updates.items():
-                    self._meta_set(key, value)
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name}：" + "；".join(parsed["errors"].values()),
+                                  "detail": parsed["errors"]}, 400)
+                if not isinstance(assets, list) or len(assets) > 64 or any(not isinstance(a, str) for a in assets):
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的资产绑定格式不正确"}, 400)
+                prev = saved.get(str(raw.get("id") or ""))
+                ak = str(raw.get("access_key_id") or "").strip() or (prev["access_key_id"] if prev else "")
+                sk = str(raw.get("access_key_secret") or "").strip() or (prev["access_key_secret"] if prev else "")
+                if len(ak) > 256 or len(sk) > 256:
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的凭据过长"}, 400)
+                entries.append({
+                    "id": str(raw.get("id") or "") or _new_id("rc"),
+                    "name": name,
+                    "enabled": bool(raw.get("enabled", True)),
+                    "region": region,
+                    "access_key_id": ak,
+                    "access_key_secret": sk,
+                    "policies": [str(p) for p in policies],
+                    "assets": [str(a) for a in assets],
+                })
+            self._meta_set("ram_connections", json.dumps(entries, ensure_ascii=False))
+            ram_saved = True
 
         self._apply_llm_settings(llm_base, llm_model, llm_key if isinstance(llm_key, str) else None)
         self.db.audit(
@@ -1215,7 +1240,7 @@ class WebApp:
                 "llm_model": bool(llm_model),
                 "llm_api_key": bool(isinstance(llm_key, str) and llm_key.strip()),
                 "prometheus_url": bool(prom_url),
-                "ram": bool(ram_updates),
+                "ram": ram_saved,
             },
         )
         prom_ok, prom_err = await self._probe_prometheus()

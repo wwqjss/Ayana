@@ -1,4 +1,4 @@
-"""RAM 接入：签名规范、权限表解析、清单外不撞不重试。"""
+"""RAM 接入：签名规范、权限表解析、多账户条目与调用门。"""
 
 from __future__ import annotations
 
@@ -138,85 +138,112 @@ class RamAccessTests(unittest.TestCase):
         self.db = Database(Path(self.tmp.name) / "t.db")
         self.addCleanup(self.db.close)
 
-    def access(self, *, allow=(), responses=None):
+    def entry(self, name, *, policies=(), assets=(), enabled=True, region="cn-hangzhou"):
+        return {
+            "name": name, "enabled": enabled, "region": region,
+            "access_key_id": "AKID", "access_key_secret": "SECRET",
+            "policies": list(policies), "assets": list(assets),
+        }
+
+    def access(self, *entries, responses=None):
         fetch = FakeFetch(responses or {"ListInstances": (200, b"{}")})
         client = make_client(fetch)
-        ram = RamAccess(client, self.db, allow=tuple(allow))
+        ram = RamAccess(client, self.db, connections=list(entries))
         return ram, fetch
 
-    def set_policies(self, *texts):
+    def set_meta_connections(self, entries):
         self.db.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('ram_policies', ?)",
-            (json.dumps(list(texts), ensure_ascii=False),),
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('ram_connections', ?)",
+            (json.dumps(entries, ensure_ascii=False),),
         )
 
-    def test_policy_table_drives_capabilities(self):
-        ram, _ = self.access()
-        self.set_policies(AGENT_QLY_POLICY)
+    def test_policy_table_drives_per_connection_capabilities(self):
+        ram, _ = self.access(self.entry("主账号-香港", policies=[AGENT_QLY_POLICY], assets=["sora"]))
         caps = ram.capabilities()
-        self.assertIn("swas-open:RebootInstance", caps["effective_actions"])
-        self.assertEqual(caps["policies"], [AGENT_QLY_POLICY])
+        self.assertEqual(len(caps["connections"]), 1)
+        conn = caps["connections"][0]
+        self.assertEqual(conn["name"], "主账号-香港")
+        self.assertEqual(conn["assets"], ["sora"])
+        self.assertIn("swas-open:RebootInstance", conn["effective_actions"])
 
-    def test_policy_table_gates_calls(self):
-        ram, fetch = self.access(responses={"RebootInstance": (200, b"{}")})
-        self.set_policies(AGENT_QLY_POLICY)
-        out = ram.call("swas-open", "RebootInstance", {"InstanceId": "i-1"})
-        self.assertTrue(out["ok"])
+    def test_pick_by_name_by_asset_and_default(self):
+        ram, _ = self.access(
+            self.entry("A-杭州", policies=[AGENT_QLY_POLICY], assets=["kanata"], enabled=False),
+            self.entry("B-香港", policies=[AGENT_QLY_POLICY], assets=["sora"]),
+        )
+        self.assertEqual(ram.pick(connection="B-香港")["name"], "B-香港")
+        self.assertEqual(ram.pick(asset_id="sora")["name"], "B-香港")
+        self.assertEqual(ram.pick()["name"], "B-香港")  # 默认取第一个启用的
         with self.assertRaises(RamError) as cm:
-            ram.call("ecs", "DescribeInstances", {})
-        self.assertEqual(cm.exception.code, "not_in_capabilities")
-        self.assertEqual(len(fetch.calls), 1, "清单外不得发请求")
+            ram.pick(connection="不存在")
+        self.assertEqual(cm.exception.code, "connection_not_found")
+        with self.assertRaises(RamError) as cm:
+            ram.pick(asset_id="未绑定")
+        self.assertEqual(cm.exception.code, "asset_unbound")
 
-    def test_wildcard_policy_matches_product(self):
-        ram, fetch = self.access(responses={"RebootInstance": (200, b"{}")})
-        self.set_policies(json.dumps({
-            "Version": "1",
-            "Statement": [{"Effect": "Allow", "Action": ["swas-open:*"], "Resource": "*"}],
-        }))
-        self.assertTrue(ram.call("swas-open", "RebootInstance", {})["ok"])
-        with self.assertRaises(RamError):
-            ram.call("ecs", "DescribeInstances", {})
+    def test_gate_is_per_connection(self):
+        only_ecs = json.dumps({"Version": "1", "Statement": [
+            {"Effect": "Allow", "Action": ["ecs:DescribeInstances"], "Resource": "*"}]})
+        ram, fetch = self.access(
+            self.entry("ecs 账户", policies=[only_ecs]),
+            self.entry("swas 账户", policies=[AGENT_QLY_POLICY]),
+        )
+        self.assertTrue(ram.call("ecs", "DescribeInstances", {}, connection="ecs 账户")["ok"])
+        with self.assertRaises(RamError) as cm:
+            ram.call("swas-open", "RebootInstance", {}, connection="ecs 账户")
+        self.assertEqual(cm.exception.code, "not_in_capabilities")
+        self.assertTrue(ram.call("swas-open", "RebootInstance", {},
+                                 connection="swas 账户", readonly_ctx=False)["ok"])
+        self.assertEqual(len(fetch.calls), 2, "清单外不得发请求")
+
+    def test_asset_id_resolves_bound_connection(self):
+        only_ecs = json.dumps({"Version": "1", "Statement": [
+            {"Effect": "Allow", "Action": ["ecs:DescribeInstances"], "Resource": "*"}]})
+        ram, _ = self.access(
+            self.entry("ecs 账户", policies=[only_ecs], assets=["kanata"]),
+            self.entry("swas 账户", policies=[AGENT_QLY_POLICY], assets=["sora"]),
+        )
+        out = ram.call("swas-open", "ListInstances", {}, asset_id="sora")
+        self.assertEqual(out["connection"], "swas 账户")
 
     def test_readonly_ctx_rejects_write_actions(self):
-        ram, _ = self.access(allow=("swas-open:RebootInstance",))
+        ram, _ = self.access(self.entry("t", policies=[AGENT_QLY_POLICY]))
         with self.assertRaises(RamError) as cm:
             ram.call("swas-open", "RebootInstance", {}, readonly_ctx=True)
         self.assertEqual(cm.exception.code, "readonly_rejects_write")
 
     def test_readonly_ctx_allows_read_actions(self):
-        ram, _ = self.access(responses={"ListInstances": (200, b"{}")})
-        self.set_policies(AGENT_QLY_POLICY)
-        out = ram.call("swas-open", "ListInstances", {}, readonly_ctx=True)
-        self.assertTrue(out["ok"])
+        ram, _ = self.access(self.entry("t", policies=[AGENT_QLY_POLICY]))
+        self.assertTrue(ram.call("swas-open", "ListInstances", {}, readonly_ctx=True)["ok"])
 
     def test_not_configured_is_clean(self):
-        ram = RamAccess(None, self.db, enabled=True)
+        ram = RamAccess(None, self.db)
         with self.assertRaises(RamError) as cm:
             ram.call("swas-open", "ListInstances", {})
         self.assertEqual(cm.exception.code, "not_configured")
 
-    def test_from_config_defaults_disabled_and_reads_secret_keys(self):
-        ram = RamAccess.from_config({
-            "ram": {"enabled": True, "region": "cn-hangzhou"},
-            "ram_access_key_id": "AKID",
-            "ram_access_key_secret": "SECRET",
-        }, self.db)
-        s = ram.settings()
-        self.assertTrue(s["enabled"])
-        self.assertIsNotNone(ram._get_client())
-        self.assertFalse(RamAccess.from_config({}, self.db).settings()["enabled"])
+    def test_meta_connections_read_from_settings_page(self):
+        ram = RamAccess.from_config({}, self.db)
+        self.set_meta_connections([
+            self.entry("主账号-香港", policies=[AGENT_QLY_POLICY], assets=["sora"]),
+        ])
+        conns = ram.connections()
+        self.assertEqual(conns[0]["name"], "主账号-香港")
+        self.assertIn("swas-open:RebootInstance", conns[0]["allow"])
+        self.assertEqual(ram.pick(asset_id="sora")["name"], "主账号-香港")
 
-    def test_meta_overrides_cfg_like_settings_page(self):
-        ram = RamAccess.from_config({"ram": {"enabled": False}}, self.db)
-        self.assertFalse(ram.settings()["enabled"])
-        for k, v in (("ram_enabled", "1"), ("ram_policies", json.dumps([AGENT_QLY_POLICY])),
-                     ("ram_region", "cn-beijing"), ("ram_access_key_id", "AK2"),
-                     ("ram_access_key_secret", "SK2")):
+    def test_legacy_flat_keys_migrate_to_default_entry(self):
+        for k, v in (("ram_enabled", "1"), ("ram_region", "cn-beijing"),
+                     ("ram_policies", json.dumps([AGENT_QLY_POLICY])),
+                     ("ram_access_key_id", "AK2"), ("ram_access_key_secret", "SK2")):
             self.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (k, v))
-        s = ram.settings()
-        self.assertTrue(s["enabled"])
-        self.assertEqual(s["region"], "cn-beijing")
-        self.assertIn("swas-open:RebootInstance", ram.effective_actions())
+        ram = RamAccess.from_config({}, self.db)
+        conns = ram.connections()
+        self.assertEqual(len(conns), 1)
+        self.assertEqual(conns[0]["name"], "默认")
+        self.assertTrue(conns[0]["enabled"])
+        self.assertEqual(conns[0]["region"], "cn-beijing")
+        self.assertIn("swas-open:RebootInstance", conns[0]["allow"])
 
 
 if __name__ == "__main__":

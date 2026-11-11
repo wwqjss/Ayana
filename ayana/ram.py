@@ -1,25 +1,37 @@
-"""阿里云 RAM 接入：能力随授权伸缩（对齐 SSH 语义）。
+"""阿里云 RAM 接入：多账户条目，能力随授权伸缩（对齐 SSH 连接语义）。
 
-- 边界 = RAM 策略本身（操作者授多少用多少），凭证走设置页（DB meta）/ secrets.json。
-- 权限表 = 粘贴的 RAM 策略源码：Effect=Allow 收动作、Deny 扣减，即能力清单本体。
+- 一条接入 = 一个账户 × 一个地域：名称 + AccessKey + Region + 权限表 + 绑定资产。
+- 边界 = RAM 策略本身；权限表粘贴策略源码，Effect=Allow 收动作、Deny 扣减，即能力清单。
 - 清单外不执行、无权限不重试；只读上下文只放行只读动作（List/Describe/Get/Query）。
+- 配置优先级（与 llm_* 一致）：DB meta（Web 设置页）> config.json > 构造默认。
 """
 
 from __future__ import annotations
 
-import base64
 import fnmatch
 import hashlib
 import hmac
+import base64
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from uuid import uuid4
 
-from .db import Database
+from datetime import datetime, timezone
+
+from .db import Database, new_id
+
+CONNECTIONS_META_KEY = "ram_connections"
+# 旧单配置键（迁移用）：有值且无 ram_connections 时合成一条「默认」接入
+_LEGACY_META_KEYS = {
+    "enabled": "ram_enabled",
+    "region": "ram_region",
+    "policies": "ram_policies",
+    "access_key_id": "ram_access_key_id",
+    "access_key_secret": "ram_access_key_secret",
+}
 
 
 class RamError(Exception):
@@ -60,7 +72,7 @@ def match_action(pattern: str, key: str) -> bool:
     return False
 
 
-def parse_policy_documents(texts: list[str]) -> dict[str, Any]:
+def parse_policy_documents(texts: Sequence[str]) -> dict[str, Any]:
     """解析 RAM 策略源码（可多份）：Effect=Allow 收动作，Deny 做扣减。"""
     allow: list[str] = []
     deny: list[str] = []
@@ -94,7 +106,6 @@ def parse_policy_documents(texts: list[str]) -> dict[str, Any]:
                 continue
             bucket = deny if effect == "deny" else allow
             bucket.extend(str(a).strip() for a in actions if str(a).strip())
-    # Deny 扣减：精确或通配覆盖
     kept = [a for a in allow if not any(match_action(d, a) or match_action(a, d) for d in deny)]
     return {"allow": kept, "deny": deny, "errors": errors}
 
@@ -191,34 +202,43 @@ class AliyunRpcClient:
         return data
 
 
-class RamAccess:
-    """能力随授权伸缩的 RAM 面：权限表（粘贴的 RAM 策略）即能力清单本体。
-
-    配置解析优先级（与 llm_* 一致）：DB meta（Web 设置页）> config.json > 构造默认。
-    """
-
-    META_KEYS = {
-        "enabled": "ram_enabled",
-        "region": "ram_region",
-        "policies": "ram_policies",
-        "access_key_id": "ram_access_key_id",
-        "access_key_secret": "ram_access_key_secret",
+def _normalize_entry(raw: dict[str, Any], fallback_id: str = "") -> dict[str, Any]:
+    policies = raw.get("policies")
+    if not isinstance(policies, list):
+        policies = []
+    assets = raw.get("assets")
+    if not isinstance(assets, list):
+        assets = []
+    parsed = parse_policy_documents([str(p) for p in policies])
+    return {
+        "id": str(raw.get("id") or fallback_id or new_id("rc")),
+        "name": str(raw.get("name") or "")[:64],
+        "enabled": bool(raw.get("enabled", True)),
+        "region": str(raw.get("region") or "")[:32],
+        "access_key_id": str(raw.get("access_key_id") or "")[:256],
+        "access_key_secret": str(raw.get("access_key_secret") or "")[:256],
+        "policies": [str(p) for p in policies],
+        "assets": [str(a) for a in assets][:64],
+        "allow": parsed["allow"],
+        "policy_errors": parsed["errors"],
     }
 
+
+class RamAccess:
+    """多账户 RAM 面：按条目隔离权限表与调用门。"""
+
     def __init__(self, client: AliyunRpcClient | None = None, db: Database | None = None, *,
-                 allow: tuple[str, ...] = (), enabled: bool = True,
+                 connections: Sequence[dict[str, Any]] = (),
                  cfg: dict[str, Any] | None = None):
         self._explicit_client = client
         self.db = db
         self.cfg = cfg or {}
-        self._def_allow = tuple(allow)
-        self._def_enabled = enabled
+        self._def_connections = tuple(connections)
         self._built: dict[tuple[str, str, str], AliyunRpcClient] = {}
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], db: Database | None = None) -> "RamAccess":
-        # 配置面默认关闭：只有显式 enabled（config/meta）才启用
-        return cls(None, db, cfg=cfg, enabled=False)
+        return cls(None, db, cfg=cfg)
 
     # ---- 配置解析 ----
 
@@ -228,53 +248,57 @@ class RamAccess:
         row = self.db.query_one("SELECT value FROM meta WHERE key=?", (meta_key,))
         return None if row is None else str(row["value"] or "")
 
-    def policies(self) -> list[str]:
-        raw = self._meta_value(self.META_KEYS["policies"])
-        if raw is None:
-            cfg_policies = (self.cfg.get("ram") or {}).get("policies") if isinstance(self.cfg.get("ram"), dict) else None
-            if isinstance(cfg_policies, list):
-                return [str(p) for p in cfg_policies]
-            return []
+    def _legacy_entry(self) -> dict[str, Any] | None:
+        """旧单配置键 → 合成一条「默认」接入；全空则 None。"""
+        raw = {name: self._meta_value(key) for name, key in _LEGACY_META_KEYS.items()}
+        if all(v is None for v in raw.values()):
+            ram = self.cfg.get("ram") if isinstance(self.cfg.get("ram"), dict) else {}
+            raw = {
+                "enabled": ram.get("enabled"),
+                "region": ram.get("region"),
+                "policies": ram.get("policies"),
+                "access_key_id": ram.get("access_key_id") or self.cfg.get("ram_access_key_id"),
+                "access_key_secret": ram.get("access_key_secret") or self.cfg.get("ram_access_key_secret"),
+            }
+            if not any(raw.values()):
+                return None
+        policies = raw.get("policies") or "[]"
         try:
-            items = json.loads(raw or "[]")
+            policy_list = [str(p) for p in json.loads(policies)] if isinstance(policies, str) else list(policies or [])
         except (TypeError, ValueError):
-            return []
-        return [str(p) for p in items] if isinstance(items, list) else []
-
-    def settings(self) -> dict[str, Any]:
-        ram = self.cfg.get("ram") if isinstance(self.cfg.get("ram"), dict) else {}
-
-        def pick(meta_key: str, fallback: Any) -> Any:
-            v = self._meta_value(meta_key)
-            return fallback if v is None else v
-
-        enabled_raw = pick(self.META_KEYS["enabled"], None)
-        if enabled_raw is not None:
-            enabled = enabled_raw.strip().lower() in ("1", "true", "yes", "on")
-        else:
-            enabled = bool(ram.get("enabled", self._def_enabled))
-        parsed = parse_policy_documents(self.policies())
-        allow = tuple(parsed["allow"]) or self._def_allow
-        # 凭据扁平 SECRET_KEYS 兜底（secrets.json / AYANA_* 环境变量）
-        ak = pick(self.META_KEYS["access_key_id"],
-                  str(ram.get("access_key_id") or self.cfg.get("ram_access_key_id") or ""))
-        sk = pick(self.META_KEYS["access_key_secret"],
-                  str(ram.get("access_key_secret") or self.cfg.get("ram_access_key_secret") or ""))
+            policy_list = []
         return {
-            "enabled": enabled,
-            "region": str(pick(self.META_KEYS["region"], ram.get("region", "")) or ""),
-            "policies": self.policies(),
-            "policy_errors": parsed["errors"],
-            "allow": allow,
-            "access_key_id": ak,
-            "access_key_secret": sk,
+            "name": "默认",
+            "enabled": str(raw.get("enabled") or "").strip().lower() in ("1", "true", "yes", "on"),
+            "region": str(raw.get("region") or ""),
+            "access_key_id": str(raw.get("access_key_id") or ""),
+            "access_key_secret": str(raw.get("access_key_secret") or ""),
+            "policies": policy_list,
+            "assets": [],
         }
 
-    def _get_client(self) -> AliyunRpcClient | None:
+    def connections(self) -> list[dict[str, Any]]:
+        raw = self._meta_value(CONNECTIONS_META_KEY)
+        entries: list[dict[str, Any]] = []
+        if raw is not None:
+            try:
+                items = json.loads(raw or "[]")
+            except (TypeError, ValueError):
+                items = []
+            if isinstance(items, list):
+                entries = [e for e in items if isinstance(e, dict)]
+        else:
+            legacy = self._legacy_entry()
+            if legacy is not None:
+                entries = [legacy]
+            elif self._def_connections:
+                entries = [dict(e) for e in self._def_connections]
+        return [_normalize_entry(e, fallback_id=f"rc-{i}") for i, e in enumerate(entries)]
+
+    def _get_client(self, entry: dict[str, Any]) -> AliyunRpcClient | None:
         if self._explicit_client is not None:
             return self._explicit_client
-        s = self.settings()
-        ak, sk, region = s["access_key_id"], s["access_key_secret"], s["region"]
+        ak, sk, region = entry["access_key_id"], entry["access_key_secret"], entry["region"]
         if not ak or not sk:
             return None
         key = (ak, sk, region)
@@ -282,35 +306,70 @@ class RamAccess:
             self._built = {key: AliyunRpcClient(ak, sk, region=region)}
         return self._built[key]
 
+    # ---- 选择 ----
+
+    def pick(self, *, connection: str = "", asset_id: str = "") -> dict[str, Any]:
+        conns = self.connections()
+        if not conns:
+            raise RamError("not_configured", "未配置任何 RAM 接入")
+        if connection:
+            for c in conns:
+                if c["id"] == connection or c["name"] == connection:
+                    return c
+            raise RamError("connection_not_found", f"找不到接入 {connection}",
+                           {"connections": [c["name"] for c in conns]})
+        if asset_id:
+            for c in conns:
+                if c["enabled"] and asset_id in c["assets"]:
+                    return c
+            raise RamError("asset_unbound", f"资产 {asset_id} 未绑定任何 RAM 接入",
+                           {"connections": [{"name": c["name"], "assets": c["assets"]} for c in conns]})
+        for c in conns:
+            if c["enabled"]:
+                return c
+        raise RamError("not_configured", "没有启用中的 RAM 接入")
+
+    def connection_for_asset(self, asset_id: str) -> dict[str, Any] | None:
+        try:
+            return self.pick(asset_id=asset_id)
+        except RamError:
+            return None
+
     # ---- 能力面 ----
 
-    def effective_actions(self) -> list[str]:
-        return list(self.settings()["allow"])
-
     def capabilities(self) -> dict[str, Any]:
-        s = self.settings()
-        return {
-            "enabled": bool(s["enabled"] and self._get_client() is not None),
-            "policies": s["policies"],
-            "policy_errors": s["policy_errors"],
-            "effective_actions": self.effective_actions(),
-        }
+        conns = []
+        for c in self.connections():
+            conns.append({
+                "id": c["id"],
+                "name": c["name"],
+                "enabled": c["enabled"],
+                "region": c["region"],
+                "assets": c["assets"],
+                "effective_actions": list(c["allow"]),
+                "policy_errors": c["policy_errors"],
+                "ready": bool(c["access_key_id"] and c["access_key_secret"] and self._get_client(c)),
+            })
+        return {"connections": conns}
 
     # ---- 调用门 ----
 
     def call(self, product: str, action: str, params: dict[str, Any] | None = None, *,
-             version: str = "", readonly_ctx: bool = False) -> dict[str, Any]:
-        s = self.settings()
-        client = self._get_client()
-        if not s["enabled"] or not client:
-            raise RamError("not_configured", "RAM 未启用或缺凭据")
+             version: str = "", readonly_ctx: bool = False,
+             connection: str = "", asset_id: str = "") -> dict[str, Any]:
+        entry = self.pick(connection=connection, asset_id=asset_id)
+        client = self._get_client(entry)
+        if not entry["enabled"] or not client:
+            raise RamError("not_configured",
+                           f"接入 {entry['name']} 未启用或缺凭据",
+                           {"connection": entry["name"]})
         key = f"{product}:{action}"
-        effective = self.effective_actions()
+        effective = entry["allow"]
         if not any(match_action(pattern, key) for pattern in effective):
             raise RamError(
                 "not_in_capabilities",
-                f"{key} 不在能力清单内，不执行",
-                {"effective_actions": effective},
+                f"{key} 不在 {entry['name']} 的能力清单内，不执行",
+                {"connection": entry["name"], "effective_actions": effective},
             )
         if readonly_ctx and not is_read_action(action):
             raise RamError("readonly_rejects_write",
@@ -321,4 +380,4 @@ class RamAccess:
             raise RamError("unknown_product", f"未知产品 {product}，请显式给 version",
                            {"product": product})
         data = client.request(product, ver, action, params)
-        return {"ok": True, "action": key, "data": data}
+        return {"ok": True, "action": key, "connection": entry["name"], "data": data}

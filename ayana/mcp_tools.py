@@ -407,17 +407,20 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "ram.query",
         "description": (
-            "调用阿里云 OpenAPI（诊断入口）。product=ecs/vpc/rds/cms/ram 等，action 如 DescribeInstances。"
-            "权限=RAM 策略∩能力清单；无权限直接返回 denied，不重试、不改参绕过。"
-            "只读上下文仅允许接入探测清单内的只读动作。"
+            "调用阿里云 OpenAPI（诊断入口）。product=swas-open/ecs/vpc/rds/cms/ram 等，action 如 ListInstances。"
+            "权限=所选接入的权限表∩RAM 策略；无权限直接返回 denied，不重试、不改参绕过。"
+            "用 connection 指定接入（名称），或用 asset_id 自动选绑定该资产的接入；缺省用第一个启用的接入。"
+            "只读上下文仅允许只读动作。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "product": {"type": "string", "description": "产品码，如 ecs"},
-                "action": {"type": "string", "description": "API 动作名，如 DescribeInstances"},
+                "product": {"type": "string", "description": "产品码，如 swas-open"},
+                "action": {"type": "string", "description": "API 动作名，如 ListInstances"},
                 "params": {"type": "object", "description": "业务参数"},
                 "version": {"type": "string", "description": "API 版本，缺省按产品推断"},
+                "connection": {"type": "string", "description": "接入名称或 ID，缺省用默认接入"},
+                "asset_id": {"type": "string", "description": "按资产绑定自动选接入"},
             },
             "required": ["product", "action"],
         },
@@ -425,16 +428,18 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "ram.exec",
         "description": (
-            "调用阿里云 OpenAPI 的变更类动作（写）。动作须在权限表内且 RAM 策略放行；"
-            "经写台账 claim→执行→核销留痕，失败不盲目重试。"
+            "调用阿里云 OpenAPI 的变更类动作（写）。动作须在所选接入的权限表内且 RAM 策略放行；"
+            "经写台账 claim→执行→核销留痕，失败不盲目重试。connection/asset_id 语义同 ram.query。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "product": {"type": "string", "description": "产品码，如 ecs"},
+                "product": {"type": "string", "description": "产品码，如 swas-open"},
                 "action": {"type": "string", "description": "API 动作名，如 RebootInstance"},
                 "params": {"type": "object", "description": "业务参数"},
                 "version": {"type": "string", "description": "API 版本，缺省按产品推断"},
+                "connection": {"type": "string", "description": "接入名称或 ID，缺省用默认接入"},
+                "asset_id": {"type": "string", "description": "按资产绑定自动选接入"},
             },
             "required": ["product", "action"],
         },
@@ -657,6 +662,8 @@ class OpsTools:
                 product, action, params,
                 version=str(args.get("version") or ""),
                 readonly_ctx=bool(getattr(self.ctx, "readonly", False)),
+                connection=str(args.get("connection") or "").strip(),
+                asset_id=str(args.get("asset_id") or "").strip(),
             )
         except RamError as e:
             raise McpToolError(e.code, e.message, e.detail) from e
