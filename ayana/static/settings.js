@@ -606,6 +606,8 @@ async function settingsCloud(context) {
       if (!panel.classList.contains("hidden")) search.focus();
     });
     search.addEventListener("input", renderOptions);
+    panel.appendChild(search);
+    panel.appendChild(options);
     wrap.appendChild(control);
     wrap.appendChild(panel);
     renderTags();
