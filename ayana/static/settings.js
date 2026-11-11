@@ -471,13 +471,20 @@ async function settingsCloud(context) {
   context.root.innerHTML = "";
   context.root.appendChild(settingsDescription(
     "云管 RAM 是多账户管理页面：一个云账户一条接入，凭据、权限表、资产绑定、启停状态彼此独立。权限表是 Ayana 本地执行约束，不修改云端 RAM 授权；实际操作须同时满足云端权限、本地权限表和 Agent 执行策略。密钥不回显、不记录日志，保存后生效。"));
+  const topBar = el("div", { class: "ram-toolbar" });
+  const addButton = el("button", { class: "btn primary", type: "button", text: "添加账户" });
+  topBar.appendChild(addButton);
+  context.root.appendChild(topBar);
   const listWrap = el("div", { class: "form-col" });
   context.root.appendChild(listWrap);
-  const addButton = el("button", { class: "btn primary", type: "button", text: "添加账户" });
-  context.root.appendChild(addButton);
 
   let assets = [];
   let conns = [];
+  let openEditor = null;
+
+  const closeEditor = () => {
+    if (openEditor) { openEditor.close(); openEditor = null; }
+  };
 
   const load = async () => {
     const [saved, assetsReply] = await Promise.all([
@@ -498,21 +505,25 @@ async function settingsCloud(context) {
   };
 
   const renderList = () => {
+    closeEditor();
     listWrap.innerHTML = "";
     if (!conns.length) {
       listWrap.appendChild(settingsDescription("还没有云账户，点「添加账户」创建一条接入。"));
       return;
     }
     conns.forEach((entry, index) => {
-      const row = el("button", {
-        class: "settings-card form-col", type: "button", style: "text-align:left;cursor:pointer",
-        onclick: () => openRamEditor(entry, index),
-      });
-      row.appendChild(el("h3", { text: entry.name || "(未命名账户)" }));
+      const row = el("div", { class: "settings-card" });
+      const head = el("div", { class: "ram-toolbar" }, [
+        el("h3", { text: entry.name || "(未命名账户)", style: "margin:0" }),
+        el("span", { class: "muted small", text: `${entry.vendor === "aliyun" ? "阿里云" : entry.vendor} · ${entry.region || "地域自动发现"} · ${entry.enabled ? "启用" : "停用"}` }),
+        el("div", { class: "spacer" }),
+        el("button", { class: "btn", type: "button", text: "编辑", onclick: () => mountEditor(entry, index, row) }),
+      ]);
+      row.appendChild(head);
       row.appendChild(el("p", {
         class: "muted small",
-        text: `${entry.vendor === "aliyun" ? "阿里云" : entry.vendor} · ${entry.region || "地域自动发现"} · ${entry.enabled ? "启用" : "停用"} · 资产 ${entry.assets.length} 个 · 权限表 ${entry.policies.length} 份`
-          + (entry.note ? `\n${entry.note}` : ""),
+        text: `资产 ${entry.assets.length} 个 · 权限表 ${entry.policies.length} 份`
+          + (entry.note ? ` · ${entry.note}` : ""),
       }));
       listWrap.appendChild(row);
     });
@@ -551,16 +562,21 @@ async function settingsCloud(context) {
     return false;
   };
 
-  function openRamEditor(entry, index) {
+  function mountEditor(entry, index, anchorCard) {
+    closeEditor();
     const isNew = index == null;
     const draft = isNew
       ? { name: "", vendor: "aliyun", enabled: true, region: "", regions: [], note: "", policies: [{ name: "权限表 1", text: "" }], assets: [], access_key_set: false, _ak: "", _sk: "" }
-      : { ...entry, _ak: "", _sk: "" };
+      : { ...entry, policies: entry.policies.map((p) => ({ ...p })), assets: entry.assets.slice(), regions: entry.regions.slice(), _ak: "", _sk: "" };
 
-    const wrap = el("div", { class: "form-col" });
+    const editor = el("div", { class: "ram-editor" });
+    editor.appendChild(el("h3", { text: isNew ? "添加账户" : `编辑账户 · ${draft.name || "(未命名)"}` }));
 
-    // ── 1. 基本信息 ──
-    const basic = settingsCard("基本信息");
+    // ── 基本信息 | 资产绑定（双列占满宽度） ──
+    const twoCol = el("div", { class: "ram-editor-grid" });
+
+    const basic = el("div", { class: "settings-card" });
+    basic.appendChild(el("h3", { text: "基本信息" }));
     const name = settingsInput("ram-ed-name", "text", draft.name || "", { placeholder: "如 主账号-香港" });
     basic.appendChild(settingsField("账户名称", name));
     const vendor = el("select", { id: "ram-ed-vendor" });
@@ -592,18 +608,59 @@ async function settingsCloud(context) {
     const note = el("textarea", { id: "ram-ed-note", rows: 2, placeholder: "备注（仅本地展示）" });
     note.value = draft.note || "";
     basic.appendChild(settingsField("备注", note));
-    wrap.appendChild(basic);
+    twoCol.appendChild(basic);
 
-    // ── 2. 权限表 ──
-    const policyCard = settingsCard("权限表", "可添加多份；每份可命名、粘贴/编辑 RAM JSON。仅本地执行约束，不改云端授权。");
-    const policyWrap = el("div", { class: "form-col" });
+    const assetCard = el("div", { class: "settings-card" });
+    assetCard.appendChild(el("h3", { text: "资产绑定" }));
+    assetCard.appendChild(el("p", {
+      class: "muted small",
+      text: "展示 Ayana 已有资产，勾选即绑定；同一资产可绑定多个账户，云操作须明确目标账户。",
+    }));
+    const search = settingsInput("ram-ed-asset-search", "text", "", { placeholder: "搜索资产 ID / 名称" });
+    assetCard.appendChild(search);
+    const assetList = el("div", { class: "form-col", style: "max-height:420px;overflow:auto" });
+    const assetCount = el("p", { class: "muted small" });
+    const renderAssetCount = () => { assetCount.textContent = `已绑定 ${draft.assets.length} 个资产`; };
+    const renderAssets = () => {
+      assetList.innerHTML = "";
+      const q = (search.value || "").trim().toLowerCase();
+      assets.forEach((a) => {
+        const label = `${a.id}${a.display_name && a.display_name !== a.id ? " · " + a.display_name : ""}`;
+        if (q && !label.toLowerCase().includes(q)) return;
+        const box = el("input", { type: "checkbox" });
+        box.checked = draft.assets.includes(a.id);
+        box.addEventListener("change", () => {
+          if (box.checked) { if (!draft.assets.includes(a.id)) draft.assets.push(a.id); }
+          else draft.assets = draft.assets.filter((x) => x !== a.id);
+          renderAssetCount();
+          context.setDirty(true);
+        });
+        assetList.appendChild(el("label", { text: label }, [box]));
+      });
+    };
+    search.addEventListener("input", renderAssets);
+    renderAssets();
+    renderAssetCount();
+    assetCard.appendChild(assetList);
+    assetCard.appendChild(assetCount);
+    twoCol.appendChild(assetCard);
+    editor.appendChild(twoCol);
+
+    // ── 权限表（全宽，多列卡片） ──
+    const policyCard = el("div", { class: "settings-card" });
+    policyCard.appendChild(el("h3", { text: "权限表" }));
+    policyCard.appendChild(el("p", {
+      class: "muted small",
+      text: "可添加多份；每份可命名、粘贴/编辑 RAM JSON。仅本地执行约束，不改云端授权。",
+    }));
+    const policyGrid = el("div", { class: "ram-policy-grid" });
     const renderPolicies = () => {
-      policyWrap.innerHTML = "";
+      policyGrid.innerHTML = "";
       draft.policies.forEach((policy, pIndex) => {
-        const box = el("div", { class: "form-col" });
+        const box = el("div", { class: "settings-card", style: "margin-bottom:0" });
         const pName = settingsInput(`ram-ed-pname-${pIndex}`, "text", policy.name || "", { placeholder: `权限表 ${pIndex + 1}` });
-        box.appendChild(settingsField(`权限表 ${pIndex + 1} 名称`, pName));
-        const text = el("textarea", { rows: 8, placeholder: '{\n  "Version": "1",\n  "Statement": [ { "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*" } ]\n}' });
+        box.appendChild(settingsField(`${policy.name || `权限表 ${pIndex + 1}`} 名称`, pName));
+        const text = el("textarea", { rows: 12, placeholder: '{\n  "Version": "1",\n  "Statement": [ { "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*" } ]\n}' });
         text.value = policy.text || "";
         const status = el("p", { class: "muted small" });
         const validate = () => {
@@ -623,9 +680,10 @@ async function settingsCloud(context) {
             status.textContent = "JSON 校验失败：" + err.message;
           }
         };
-        pName.addEventListener("input", () => { policy.name = pName.value; });
-        text.addEventListener("input", () => { policy.text = text.value; });
-        const row = el("div", { class: "settings-toolbar" }, [
+        pName.addEventListener("input", () => { policy.name = pName.value; context.setDirty(true); });
+        text.addEventListener("input", () => { policy.text = text.value; context.setDirty(true); });
+        box.appendChild(settingsField("RAM JSON", text));
+        box.appendChild(el("div", { class: "ram-toolbar" }, [
           el("button", { class: "btn", type: "button", text: "校验", onclick: validate }),
           el("button", {
             class: "btn", type: "button", text: "格式化",
@@ -640,61 +698,35 @@ async function settingsCloud(context) {
               }
             },
           }),
+          el("div", { class: "spacer" }),
           el("button", {
             class: "btn", type: "button", text: "删除",
-            onclick: () => { draft.policies.splice(pIndex, 1); if (!draft.policies.length) draft.policies.push({ name: "权限表 1", text: "" }); renderPolicies(); },
+            onclick: () => {
+              draft.policies.splice(pIndex, 1);
+              if (!draft.policies.length) draft.policies.push({ name: "权限表 1", text: "" });
+              renderPolicies();
+              context.setDirty(true);
+            },
           }),
-        ]);
-        box.appendChild(settingsField("RAM JSON", text));
-        box.appendChild(row);
+        ]));
         box.appendChild(status);
-        policyWrap.appendChild(box);
+        policyGrid.appendChild(box);
       });
     };
     renderPolicies();
-    policyCard.appendChild(policyWrap);
+    policyCard.appendChild(policyGrid);
     policyCard.appendChild(el("button", {
       class: "btn", type: "button", text: "添加权限表",
       onclick: () => {
         draft.policies.push({ name: `权限表 ${draft.policies.length + 1}`, text: "" });
         renderPolicies();
+        context.setDirty(true);
       },
     }));
-    wrap.appendChild(policyCard);
+    editor.appendChild(policyCard);
 
-    // ── 3. 资产绑定 ──
-    const assetCard = settingsCard("资产绑定", "展示 Ayana 已有资产，勾选即绑定；同一资产可绑定多个账户，云操作须明确目标账户。");
-    const search = settingsInput("ram-ed-asset-search", "text", "", { placeholder: "搜索资产 ID / 名称" });
-    assetCard.appendChild(search);
-    const assetList = el("div", { class: "form-col", style: "max-height:220px;overflow:auto" });
-    const renderAssets = () => {
-      assetList.innerHTML = "";
-      const q = (search.value || "").trim().toLowerCase();
-      assets.forEach((a) => {
-        const label = `${a.id}${a.display_name && a.display_name !== a.id ? " · " + a.display_name : ""}`;
-        if (q && !label.toLowerCase().includes(q)) return;
-        const box = el("input", { type: "checkbox" });
-        box.checked = draft.assets.includes(a.id);
-        box.addEventListener("change", () => {
-          if (box.checked) { if (!draft.assets.includes(a.id)) draft.assets.push(a.id); }
-          else draft.assets = draft.assets.filter((x) => x !== a.id);
-          renderAssetCount();
-        });
-        assetList.appendChild(el("label", { text: label }, [box]));
-      });
-    };
-    const assetCount = el("p", { class: "muted small" });
-    const renderAssetCount = () => { assetCount.textContent = `已绑定 ${draft.assets.length} 个资产`; };
-    search.addEventListener("input", renderAssets);
-    renderAssets();
-    renderAssetCount();
-    assetCard.appendChild(assetList);
-    assetCard.appendChild(assetCount);
-    wrap.appendChild(assetCard);
-
-    // ── 4. 连接测试 ──
-    const testCard = settingsCard("连接测试", "测试凭据、发现地域、按权限表查询云端能力；不落库、不改配置。");
-    const testResult = el("p", { class: "muted small" });
+    // ── 连接测试 + 操作条 ──
+    const testResult = el("p", { class: "muted small", style: "flex:1 1 260px" });
     const testBtn = el("button", {
       class: "btn", type: "button", text: "连接测试",
       onclick: async () => {
@@ -747,15 +779,7 @@ async function settingsCloud(context) {
         }
       },
     });
-    testCard.appendChild(testBtn);
-    testCard.appendChild(testResult);
-    wrap.appendChild(testCard);
 
-    showModal(isNew ? "添加账户" : `账户 · ${draft.name || "(未命名)"}`, [wrap]);
-
-    // ── 底部动作 ──
-    const footer = $("modal") && $("modal").querySelector(".modal-card > .modal-actions");
-    const closeBtn = el("button", { class: "btn", type: "button", text: "取消", onclick: () => closeModal() });
     const delBtn = el("button", { class: "btn", type: "button", text: isNew ? "" : "删除此账户" });
     if (!isNew) {
       let armed = false;
@@ -763,11 +787,11 @@ async function settingsCloud(context) {
         if (!armed) { armed = true; delBtn.textContent = "确认删除？再点一次"; return; }
         conns.splice(index, 1);
         await persist();
-        closeModal();
       });
     } else {
       delBtn.classList.add("hidden");
     }
+    const cancelBtn = el("button", { class: "btn", type: "button", text: "取消", onclick: () => { closeEditor(); renderList(); } });
     const saveBtn = el("button", {
       class: "btn primary", type: "button", text: "保存",
       onclick: async () => {
@@ -782,18 +806,32 @@ async function settingsCloud(context) {
           draft._sk = keySecret.value.trim();
           if (isNew) conns.push(draft);
           else conns[index] = draft;
-          if (await persist()) closeModal();
+          if (await persist()) context.setDirty(false);
           else if (isNew) conns.pop();
         } finally {
           saveBtn.disabled = false;
         }
       },
     });
-    if (footer) [delBtn, closeBtn, saveBtn].forEach((b) => footer.appendChild(b));
-    else wrap.appendChild(saveBtn);
+    editor.appendChild(el("div", { class: "ram-toolbar" }, [
+      testBtn, testResult,
+      el("div", { class: "spacer" }),
+      delBtn, cancelBtn, saveBtn,
+    ]));
+
+    if (isNew) listWrap.insertBefore(editor, listWrap.firstChild);
+    else if (anchorCard && anchorCard.parentElement) {
+      anchorCard.parentElement.insertBefore(editor, anchorCard.nextSibling);
+    } else {
+      listWrap.appendChild(editor);
+    }
+    openEditor = { close: () => editor.remove() };
   }
 
-  addButton.addEventListener("click", () => openRamEditor(null, null));
+  addButton.addEventListener("click", () => {
+    if (openEditor) { closeEditor(); renderList(); }
+    mountEditor(null, null, null);
+  });
   await load();
 }
 

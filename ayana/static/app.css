@@ -856,6 +856,24 @@ body.settings-open, body.settings-page-open { overflow: hidden; }
 .settings-card h4 { color: #d2d9e3; font-size: 13px; font-weight: 550; margin: 18px 0 10px; }
 .settings-card p { line-height: 1.7; }
 .settings-card .settings-description { margin-bottom: 16px; }
+/* ── 云管 RAM 内联编辑（占满页面宽度，无弹窗） ── */
+.ram-editor {
+  min-width: 0; padding: 22px 24px; margin-bottom: 18px;
+  border: 1px solid rgba(90,167,255,.35); border-radius: 14px; background: rgba(90,167,255,.045);
+}
+.ram-editor-grid {
+  display: grid; grid-template-columns: minmax(320px, 2fr) minmax(320px, 3fr);
+  gap: 18px; align-items: start;
+}
+.ram-policy-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 18px; align-items: start;
+}
+.ram-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 14px 0; }
+.ram-toolbar .spacer { flex: 1; }
+@media (max-width: 1150px) {
+  .ram-editor-grid { grid-template-columns: 1fr; }
+}
 .settings-section { margin: 27px 0 18px; }
 .settings-section > h3 { margin-bottom: 13px; }
 .settings-row {
