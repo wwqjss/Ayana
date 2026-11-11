@@ -470,61 +470,65 @@ async function settingsNotifications(context) {
 async function settingsCloud(context) {
   context.root.innerHTML = "";
   context.root.appendChild(settingsDescription(
-    "阿里云 RAM 云管：边界=你授的 RAM 策略，给什么用什么。声明权限备注与写动作清单，接入探测校准实际可用动作；清单外不执行、无权限不重试。密钥只保存不回显。"));
+    "阿里云 RAM 云管：边界=你授的 RAM 策略，给什么用什么。把 RAM 控制台的策略源码贴进权限表即可，系统据此解析动作清单；清单外不执行、无权限不重试。密钥只保存不回显。"));
   const saved = await api("/api/settings/global");
   if (!context.active()) return;
   if (!saved || !saved.ok) { context.root.appendChild(settingsDescription("配置加载失败，请重试。")); return; }
 
-  const card = settingsCard("接入配置", "启用后填写区域、备注与写动作清单；AccessKey 留空表示保留已保存的值。");
+  const card = settingsCard("接入配置", "启用后填写区域与 AccessKey；留空的密钥表示保留已保存的值。");
   const enabled = el("input", { id: "ram-enabled", type: "checkbox" });
   enabled.checked = !!saved.ram_enabled;
   card.appendChild(settingsField("启用 RAM 云管", enabled));
   const region = settingsInput("ram-region", "text", saved.ram_region || "", { placeholder: "cn-hangzhou" });
   card.appendChild(settingsField("Region", region, "如 cn-hangzhou；API 无区域概念时留空。"));
-  const note = el("textarea", { id: "ram-note", rows: 3, placeholder: "这个 RAM 能做什么，例如：ECS 只读诊断 + 重启实例" });
-  note.value = saved.ram_note || "";
-  card.appendChild(settingsField("权限备注", note, "给 Agent 看的权限说明，避免它试探撞墙。"));
-  const allow = el("textarea", { id: "ram-allow", rows: 4, placeholder: "写动作清单，每行一个，如 ecs:RebootInstance；只读诊断不用填" });
-  allow.value = (saved.ram_allow || []).join("\n");
-  card.appendChild(settingsField("写动作清单（allow）", allow, "声明后才可执行写动作；只读动作由接入探测自动放行。"));
   const keyId = settingsInput("ram-ak", "text", "", { placeholder: saved.ram_access_key_set ? "已保存；留空保留" : "AccessKey ID" });
   card.appendChild(settingsField("AccessKey ID", keyId));
   const keySecret = settingsInput("ram-sk", "password", "", { autocomplete: "new-password", placeholder: saved.ram_access_key_set ? "已保存；留空保留" : "AccessKey Secret" });
   card.appendChild(settingsField("AccessKey Secret", keySecret));
   context.root.appendChild(card);
 
-  const probeCard = settingsCard("接入探测");
-  const probeLine = el("p", { class: "muted small" });
-  const renderProbe = () => {
-    const p = saved.ram_probe || {};
-    probeLine.textContent = p.probed_at
-      ? `上次探测：放行 ${(p.allowed || []).length} 项，拒绝 ${(p.denied || []).length} 项（${(p.allowed || []).join("、") || "无"}）`
-      : "尚未探测。探测用固定只读清单校准「实际能查什么」。";
-  };
-  renderProbe();
-  probeCard.appendChild(probeLine);
-  context.root.appendChild(probeCard);
+  const policyCard = settingsCard("权限表", "每条 = 一份 RAM 策略源码（JSON）。Effect=Allow 收动作、Deny 扣减，即 Agent 的能力清单。");
+  const policyList = el("div", { class: "form-col" });
+  const derived = el("p", { class: "muted small" });
+  const policies = (saved.ram_policies || []).slice();
 
-  const nodes = [enabled, region, note, allow, keyId, keySecret];
-  nodes.forEach((node) => node.addEventListener("input", () => context.setDirty(true)));
+  const renderDerived = () => {
+    const actions = saved.ram_allow || [];
+    derived.textContent = actions.length
+      ? `解析出 ${actions.length} 个动作：${actions.join("、")}`
+      : "尚未填权限表。";
+  };
+  const renderPolicies = () => {
+    policyList.innerHTML = "";
+    policies.forEach((text, index) => {
+      const box = el("textarea", { rows: 8, placeholder: '{\n  "Version": "1",\n  "Statement": [ { "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*" } ]\n}' });
+      box.value = text;
+      box.addEventListener("input", () => { policies[index] = box.value; context.setDirty(true); });
+      const remove = el("button", { class: "btn", type: "button", text: "删除", onclick: () => { policies.splice(index, 1); renderPolicies(); context.setDirty(true); } });
+      policyList.appendChild(el("div", { class: "form-col" }, [
+        el("label", { text: `权限说明 ${index + 1}` }, [box]),
+        remove,
+      ]));
+    });
+    renderDerived();
+  };
+  renderPolicies();
+  policyCard.appendChild(policyList);
+  policyCard.appendChild(el("button", {
+    class: "btn", type: "button", text: "添加权限说明",
+    onclick: () => { policies.push(""); renderPolicies(); context.setDirty(true); },
+  }));
+  policyCard.appendChild(derived);
+  context.root.appendChild(policyCard);
+
+  [enabled, region, keyId, keySecret].forEach((node) => node.addEventListener("input", () => context.setDirty(true)));
   enabled.addEventListener("change", () => context.setDirty(true));
 
-  context.button("运行接入探测", async () => {
-    context.setBusy(true);
-    try {
-      const reply = await api("/api/settings/ram/probe", { method: "POST", body: JSON.stringify({}) });
-      if (!context.active()) return;
-      if (reply && reply.ok) { saved.ram_probe = reply.probe; renderProbe(); context.feedback("探测完成，能力清单已更新。"); }
-      else context.feedback((reply && (reply.message || reply.error)) || "探测失败，请核对凭据。", true);
-    } finally { context.setBusy(false); }
-  });
   context.button("保存", async () => {
-    const allowList = allow.value.split("\n").map((s) => s.trim()).filter(Boolean);
     const payload = {
       ram_enabled: enabled.checked,
       ram_region: region.value.trim(),
-      ram_note: note.value,
-      ram_allow: allowList,
+      ram_policies: policies.map((p) => p.trim()).filter(Boolean),
     };
     if (keyId.value.trim()) payload.ram_access_key_id = keyId.value.trim();
     if (keySecret.value.trim()) payload.ram_access_key_secret = keySecret.value.trim();
@@ -536,7 +540,7 @@ async function settingsCloud(context) {
         Object.assign(saved, reply);
         keyId.value = ""; keySecret.value = "";
         context.setDirty(false);
-        renderProbe();
+        renderPolicies();
         context.feedback("已保存，MCP 侧即时生效。");
       } else {
         context.feedback((reply && (reply.message || reply.error)) || "保存失败，请重试。", true);

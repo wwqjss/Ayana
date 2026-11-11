@@ -219,7 +219,6 @@ class WebApp:
         app.router.add_get("/api/settings/global", self.api_settings_global_get)
         app.router.add_post("/api/settings/global", self.api_settings_global_post)
         app.router.add_post("/api/settings/model/test", self.api_settings_model_test)
-        app.router.add_post("/api/settings/ram/probe", self.api_settings_ram_probe)
         app.router.add_get("/api/settings/prompts", self.api_settings_prompts_get)
         app.router.add_post("/api/settings/prompts", self.api_settings_prompts_save)
         app.router.add_post("/api/settings/prompts/restore", self.api_settings_prompts_restore)
@@ -1080,24 +1079,13 @@ class WebApp:
         return {
             "ram_enabled": s["enabled"],
             "ram_region": s["region"],
-            "ram_note": s["note"],
+            "ram_policies": s["policies"],
+            "ram_policy_errors": s["policy_errors"],
             "ram_allow": list(s["allow"]),
             "ram_access_key_set": bool(s["access_key_id"] and s["access_key_secret"]),
             "ram_access_key_id_masked": self._mask_secret(s["access_key_id"]),
             "ram_access_key_secret_masked": self._mask_secret(s["access_key_secret"]),
-            "ram_probe": ram.capabilities()["probe"],
         }
-
-    async def api_settings_ram_probe(self, request: web.Request) -> web.Response:
-        """管理员显式跑接入探测；凭据错误原样返回，不静默。"""
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        try:
-            result = self._ram_service().probe()
-        except Exception as exc:  # noqa: BLE001 — RamError 等转为可读错误
-            return _json({"ok": False, "error": getattr(exc, "code", "probe_failed"),
-                          "message": str(exc)[:200]}, 400)
-        return _json({"ok": True, "probe": result, **self._ram_settings_view()})
 
     async def api_settings_global_get(self, request: web.Request) -> web.Response:
         sess = self._require_admin(request)
@@ -1192,20 +1180,20 @@ class WebApp:
                 if region and not re.fullmatch(r"[a-z0-9-]{1,32}", region):
                     return _json({"ok": False, "error": "bad_ram_region", "message": "region 格式不正确"}, 400)
                 ram_updates["ram_region"] = region
-            if "ram_note" in body:
-                note = str(body.get("ram_note") or "")
-                if len(note) > 500:
-                    return _json({"ok": False, "error": "bad_ram_note", "message": "备注最长 500 字符"}, 400)
-                ram_updates["ram_note"] = note
-            if "ram_allow" in body:
-                allow = body.get("ram_allow")
-                if not isinstance(allow, list) or len(allow) > 100 or any(
-                    not isinstance(a, str) or not re.fullmatch(r"[A-Za-z0-9_-]+:[A-Za-z0-9_-]+", a.strip())
-                    for a in allow
+            if "ram_policies" in body:
+                policies = body.get("ram_policies")
+                if not isinstance(policies, list) or len(policies) > 20 or any(
+                    not isinstance(p, str) or len(p) > 20000 for p in policies
                 ):
-                    return _json({"ok": False, "error": "bad_ram_allow",
-                                  "message": "allow 需为动作清单，如 ecs:RebootInstance"}, 400)
-                ram_updates["ram_allow"] = json.dumps([a.strip() for a in allow], ensure_ascii=False)
+                    return _json({"ok": False, "error": "bad_ram_policies",
+                                  "message": "权限表需为策略源码列表"}, 400)
+                from .ram import parse_policy_documents
+
+                parsed = parse_policy_documents([str(p) for p in policies])
+                if parsed["errors"]:
+                    return _json({"ok": False, "error": "bad_ram_policies",
+                                  "message": "；".join(parsed["errors"].values()), "detail": parsed["errors"]}, 400)
+                ram_updates["ram_policies"] = json.dumps([str(p) for p in policies], ensure_ascii=False)
             for secret_key in ("ram_access_key_id", "ram_access_key_secret"):
                 if secret_key in body:
                     value = str(body.get(secret_key) or "").strip()

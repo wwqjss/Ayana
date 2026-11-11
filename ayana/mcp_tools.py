@@ -399,15 +399,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "ram.capabilities",
         "description": (
-            "查看 RAM 云管能力面：操作者声明的权限备注（note）+ 接入探测校准出的有效动作清单。"
-            "只在清单内行动；清单外的动作不要尝试。probe=true 时先跑一遍只读探测校准清单。"
+            "查看 RAM 云管能力面：操作者权限表（RAM 策略源码）解析出的动作清单。"
+            "只在清单内行动；清单外的动作不要尝试。"
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "probe": {"type": "boolean", "description": "先执行接入探测再返回"},
-            },
-        },
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "ram.query",
@@ -430,7 +425,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "ram.exec",
         "description": (
-            "调用阿里云 OpenAPI 的变更类动作（写）。动作须在 ram.allow 声明且 RAM 策略放行；"
+            "调用阿里云 OpenAPI 的变更类动作（写）。动作须在权限表内且 RAM 策略放行；"
             "经写台账 claim→执行→核销留痕，失败不盲目重试。"
         ),
         "inputSchema": {
@@ -667,15 +662,7 @@ class OpsTools:
             raise McpToolError(e.code, e.message, e.detail) from e
 
     async def ram_capabilities(self, args: dict[str, Any]) -> dict[str, Any]:
-        ram = self._ram()
-        if args.get("probe"):
-            from .ram import RamError
-
-            try:
-                ram.probe()
-            except RamError as e:
-                raise McpToolError(e.code, e.message, e.detail) from e
-        return {"ok": True, **ram.capabilities()}
+        return {"ok": True, **self._ram().capabilities()}
 
     async def ram_query(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._ram_call(args)
