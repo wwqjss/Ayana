@@ -1,8 +1,10 @@
 """阿里云 RAM 接入：多账户条目，能力随授权伸缩（对齐 SSH 连接语义）。
 
-- 一条接入 = 一个账户 × 一个地域：名称 + AccessKey + Region + 权限表 + 绑定资产。
-- 边界 = RAM 策略本身；权限表粘贴策略源码，Effect=Allow 收动作、Deny 扣减，即能力清单。
-- 清单外不执行、无权限不重试；只读上下文只放行只读动作（List/Describe/Get/Query）。
+- 一条接入 = 一个云账户：名称 + 云厂商 + AccessKey + 地域 + 备注 + 多份命名权限表 + 绑定资产。
+- 边界 = 云端 RAM 策略 × 本地权限表 × Agent 执行策略；权限表只是本地执行约束，
+  不修改云端授权。清单外不执行、无权限不重试。
+- 云操作必须明确目标接入（connection）；资产可绑定多个账户，不隐式挑选。
+- 只读上下文只放行只读动作（List/Describe/Get/Query/Head）。
 - 配置优先级（与 llm_* 一致）：DB meta（Web 设置页）> config.json > 构造默认。
 """
 
@@ -33,6 +35,8 @@ _LEGACY_META_KEYS = {
     "access_key_secret": "ram_access_key_secret",
 }
 
+VENDORS = ("aliyun",)
+
 
 class RamError(Exception):
     def __init__(self, code: str, message: str = "", detail: dict | None = None):
@@ -55,6 +59,16 @@ PRODUCT_VERSIONS: dict[str, str] = {
 
 # 只读类动作前缀（只读上下文放行判定）
 _READ_PREFIXES = ("List", "Describe", "Get", "Query", "Head")
+
+# 连接测试：地域发现动作（按序尝试）
+REGION_DISCOVERY = {
+    "aliyun": (
+        ("swas-open", "2020-06-01", "ListRegions"),
+        ("ecs", "2014-05-26", "DescribeRegions"),
+    ),
+}
+
+CAPABILITY_PROBE_CAP = 20
 
 
 def is_read_action(action: str) -> bool:
@@ -202,26 +216,130 @@ class AliyunRpcClient:
         return data
 
 
+def _normalize_policies(raw: Any) -> list[dict[str, str]]:
+    """兼容旧字符串权限表；统一为 [{name, text}]。"""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, dict):
+            out.append({
+                "name": str(item.get("name") or f"权限表 {idx + 1}")[:64],
+                "text": str(item.get("text") or ""),
+            })
+        else:
+            out.append({"name": f"权限表 {idx + 1}", "text": str(item)})
+    return out[:20]
+
+
 def _normalize_entry(raw: dict[str, Any], fallback_id: str = "") -> dict[str, Any]:
-    policies = raw.get("policies")
-    if not isinstance(policies, list):
-        policies = []
+    policies = _normalize_policies(raw.get("policies"))
     assets = raw.get("assets")
     if not isinstance(assets, list):
         assets = []
-    parsed = parse_policy_documents([str(p) for p in policies])
+    regions = raw.get("regions")
+    if not isinstance(regions, list):
+        regions = []
+    parsed = parse_policy_documents([p["text"] for p in policies])
+    vendor = str(raw.get("vendor") or "aliyun").strip().lower()
     return {
         "id": str(raw.get("id") or fallback_id or new_id("rc")),
         "name": str(raw.get("name") or "")[:64],
+        "vendor": vendor if vendor in VENDORS else "aliyun",
         "enabled": bool(raw.get("enabled", True)),
         "region": str(raw.get("region") or "")[:32],
+        "regions": [str(r)[:32] for r in regions][:50],
+        "note": str(raw.get("note") or "")[:500],
         "access_key_id": str(raw.get("access_key_id") or "")[:256],
         "access_key_secret": str(raw.get("access_key_secret") or "")[:256],
-        "policies": [str(p) for p in policies],
+        "policies": policies,
         "assets": [str(a) for a in assets][:64],
         "allow": parsed["allow"],
         "policy_errors": parsed["errors"],
     }
+
+
+def _extract_regions(data: dict[str, Any]) -> list[str]:
+    """从地域发现响应里宽松提取 RegionId 列表。"""
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key in ("RegionId", "regionId", "Region", "region"):
+                val = node.get(key)
+                if isinstance(val, str) and val and val not in found:
+                    found.append(val)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data.get("Regions") or data.get("regions") or data)
+    return found
+
+
+def run_connection_test(entry: dict[str, Any], *,
+                        fetch: Callable[[str], tuple[int, bytes]] | None = None) -> dict[str, Any]:
+    """连接测试：测凭据、发现地域、按本地权限表试探云端能力。不落库、不改配置。"""
+    e = _normalize_entry(entry)
+    if not e["access_key_id"] or not e["access_key_secret"]:
+        raise RamError("not_configured", "缺少 AccessKey")
+    client = AliyunRpcClient(e["access_key_id"], e["access_key_secret"],
+                             region=e["region"], fetch=fetch)
+    result: dict[str, Any] = {
+        "credential_ok": False,
+        "regions": [],
+        "region_used": e["region"],
+        "capabilities": {"checked": 0, "allowed": [], "denied": [], "errors": {}},
+    }
+
+    # 1) 凭据 + 地域发现：任一非鉴权失败都说明签名可用
+    for product, version, action in REGION_DISCOVERY.get(e["vendor"], REGION_DISCOVERY["aliyun"]):
+        try:
+            data = client.request(product, version, action, {})
+            result["credential_ok"] = True
+            regions = _extract_regions(data)
+            if regions:
+                result["regions"] = regions[:50]
+                if not result["region_used"]:
+                    result["region_used"] = regions[0]
+                break
+        except RamError as exc:
+            if exc.code == "denied":
+                result["credential_ok"] = True  # 签名通过，只是没授权该动作
+            elif exc.code in ("auth_failed", "network"):
+                result["auth_error"] = exc.message
+                raise
+    if not result["credential_ok"]:
+        raise RamError("auth_failed", "凭据校验未通过")
+
+    # 2) 云端能力：按本地权限表的只读动作逐个试探（只读、有上限）
+    allowed: list[str] = []
+    denied: list[str] = []
+    errors: dict[str, str] = {}
+    seen: set[str] = set()
+    for key in e["allow"]:
+        if "*" in key or ":" not in key or key in seen:
+            continue
+        product, action = key.split(":", 1)
+        if not is_read_action(action):
+            continue
+        seen.add(key)
+        if len(seen) > CAPABILITY_PROBE_CAP:
+            break
+        try:
+            client.request(product, PRODUCT_VERSIONS.get(product, ""), action, {})
+            allowed.append(key)
+        except RamError as exc:
+            if exc.code == "denied":
+                denied.append(key)
+            else:
+                errors[key] = exc.code
+    result["capabilities"] = {
+        "checked": len(seen), "allowed": allowed, "denied": denied, "errors": errors,
+    }
+    return result
 
 
 class RamAccess:
@@ -298,7 +416,8 @@ class RamAccess:
     def _get_client(self, entry: dict[str, Any]) -> AliyunRpcClient | None:
         if self._explicit_client is not None:
             return self._explicit_client
-        ak, sk, region = entry["access_key_id"], entry["access_key_secret"], entry["region"]
+        ak, sk = entry["access_key_id"], entry["access_key_secret"]
+        region = entry["region"] or (entry["regions"][0] if entry["regions"] else "")
         if not ak or not sk:
             return None
         key = (ak, sk, region)
@@ -306,34 +425,20 @@ class RamAccess:
             self._built = {key: AliyunRpcClient(ak, sk, region=region)}
         return self._built[key]
 
-    # ---- 选择 ----
+    # ---- 选择（云操作必须明确目标账户）----
 
-    def pick(self, *, connection: str = "", asset_id: str = "") -> dict[str, Any]:
+    def pick(self, connection: str) -> dict[str, Any]:
         conns = self.connections()
         if not conns:
             raise RamError("not_configured", "未配置任何 RAM 接入")
-        if connection:
-            for c in conns:
-                if c["id"] == connection or c["name"] == connection:
-                    return c
-            raise RamError("connection_not_found", f"找不到接入 {connection}",
+        if not connection:
+            raise RamError("connection_required", "云操作必须明确目标接入账户",
                            {"connections": [c["name"] for c in conns]})
-        if asset_id:
-            for c in conns:
-                if c["enabled"] and asset_id in c["assets"]:
-                    return c
-            raise RamError("asset_unbound", f"资产 {asset_id} 未绑定任何 RAM 接入",
-                           {"connections": [{"name": c["name"], "assets": c["assets"]} for c in conns]})
         for c in conns:
-            if c["enabled"]:
+            if c["id"] == connection or c["name"] == connection:
                 return c
-        raise RamError("not_configured", "没有启用中的 RAM 接入")
-
-    def connection_for_asset(self, asset_id: str) -> dict[str, Any] | None:
-        try:
-            return self.pick(asset_id=asset_id)
-        except RamError:
-            return None
+        raise RamError("connection_not_found", f"找不到接入 {connection}",
+                       {"connections": [c["name"] for c in conns]})
 
     # ---- 能力面 ----
 
@@ -343,21 +448,30 @@ class RamAccess:
             conns.append({
                 "id": c["id"],
                 "name": c["name"],
+                "vendor": c["vendor"],
                 "enabled": c["enabled"],
-                "region": c["region"],
+                "region": c["region"] or (c["regions"][0] if c["regions"] else ""),
+                "regions": c["regions"],
+                "note": c["note"],
                 "assets": c["assets"],
+                "policies": [{"name": p["name"], "actions": self._policy_actions(p["text"])} for p in c["policies"]],
                 "effective_actions": list(c["allow"]),
                 "policy_errors": c["policy_errors"],
                 "ready": bool(c["access_key_id"] and c["access_key_secret"] and self._get_client(c)),
             })
         return {"connections": conns}
 
+    @staticmethod
+    def _policy_actions(text: str) -> list[str]:
+        parsed = parse_policy_documents([text])
+        return parsed["allow"]
+
     # ---- 调用门 ----
 
     def call(self, product: str, action: str, params: dict[str, Any] | None = None, *,
              version: str = "", readonly_ctx: bool = False,
-             connection: str = "", asset_id: str = "") -> dict[str, Any]:
-        entry = self.pick(connection=connection, asset_id=asset_id)
+             connection: str = "") -> dict[str, Any]:
+        entry = self.pick(connection)
         client = self._get_client(entry)
         if not entry["enabled"] or not client:
             raise RamError("not_configured",
@@ -373,7 +487,7 @@ class RamAccess:
             )
         if readonly_ctx and not is_read_action(action):
             raise RamError("readonly_rejects_write",
-                           "只读上下文只允许只读动作（List/Describe/Get/Query）",
+                           "只读上下文只允许只读动作（List/Describe/Get/Query/Head）",
                            {"action": key})
         ver = version or PRODUCT_VERSIONS.get(product) or ""
         if not ver:

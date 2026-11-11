@@ -219,6 +219,7 @@ class WebApp:
         app.router.add_get("/api/settings/global", self.api_settings_global_get)
         app.router.add_post("/api/settings/global", self.api_settings_global_post)
         app.router.add_post("/api/settings/model/test", self.api_settings_model_test)
+        app.router.add_post("/api/settings/ram/test", self.api_settings_ram_test)
         app.router.add_get("/api/settings/prompts", self.api_settings_prompts_get)
         app.router.add_post("/api/settings/prompts", self.api_settings_prompts_save)
         app.router.add_post("/api/settings/prompts/restore", self.api_settings_prompts_restore)
@@ -1080,8 +1081,11 @@ class WebApp:
             out.append({
                 "id": c["id"],
                 "name": c["name"],
+                "vendor": c["vendor"],
                 "enabled": c["enabled"],
                 "region": c["region"],
+                "regions": c["regions"],
+                "note": c["note"],
                 "assets": c["assets"],
                 "policies": c["policies"],
                 "allow": c["allow"],
@@ -1091,6 +1095,28 @@ class WebApp:
                 "access_key_secret_masked": self._mask_secret(c["access_key_secret"]),
             })
         return {"ram_connections": out}
+
+    async def api_settings_ram_test(self, request: web.Request) -> web.Response:
+        """连接测试（草稿条目，不落库）：测凭据、发现地域、按权限表试探云端能力。"""
+        sess = self._require_admin(request)
+        self._check_csrf(request, sess)
+        try:
+            body = await request.json()
+        except Exception:
+            return _json({"ok": False, "error": "bad_json"}, 400)
+        entry = body.get("entry") if isinstance(body, dict) else None
+        if not isinstance(entry, dict):
+            return _json({"ok": False, "error": "bad_request", "message": "缺少 entry"}, 400)
+        from .ram import RamError, run_connection_test
+
+        try:
+            result = run_connection_test(entry)
+        except RamError as exc:
+            return _json({"ok": False, "error": exc.code, "message": exc.message,
+                          "detail": exc.detail}, 400)
+        except Exception as exc:  # noqa: BLE001 — 测试边界统一成可读错误
+            return _json({"ok": False, "error": "test_failed", "message": str(exc)[:200]}, 400)
+        return _json({"ok": True, "test": result})
 
     async def api_settings_global_get(self, request: web.Request) -> web.Response:
         sess = self._require_admin(request)
@@ -1190,20 +1216,43 @@ class WebApp:
                                   "message": f"第 {idx + 1} 条接入格式不正确"}, 400)
                 name = str(raw.get("name") or "").strip()
                 region = str(raw.get("region") or "").strip()
+                vendor = str(raw.get("vendor") or "aliyun").strip().lower()
+                note = str(raw.get("note") or "")
                 policies = raw.get("policies") or []
+                regions = raw.get("regions") or []
                 assets = raw.get("assets") or []
                 if not name or len(name) > 64:
                     return _json({"ok": False, "error": "bad_ram_connections",
                                   "message": f"第 {idx + 1} 条接入需填名称"}, 400)
+                if vendor not in ("aliyun",):
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的云厂商暂不支持"}, 400)
                 if region and not re.fullmatch(r"[a-z0-9-]{1,32}", region):
                     return _json({"ok": False, "error": "bad_ram_connections",
                                   "message": f"{name} 的 region 格式不正确"}, 400)
-                if not isinstance(policies, list) or len(policies) > 20 or any(
-                    not isinstance(p, str) or len(p) > 20000 for p in policies
+                if len(note) > 500:
+                    return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的备注最长 500 字符"}, 400)
+                if not isinstance(regions, list) or len(regions) > 50 or any(
+                    not isinstance(r, str) or not re.fullmatch(r"[a-z0-9-]{1,32}", r) for r in regions
                 ):
                     return _json({"ok": False, "error": "bad_ram_connections",
+                                  "message": f"{name} 的地域列表格式不正确"}, 400)
+                if not isinstance(policies, list) or len(policies) > 20:
+                    return _json({"ok": False, "error": "bad_ram_connections",
                                   "message": f"{name} 的权限表格式不正确"}, 400)
-                parsed = parse_policy_documents([str(p) for p in policies])
+                policy_docs = []
+                for p in policies:
+                    if isinstance(p, dict):
+                        p_name = str(p.get("name") or "").strip()[:64]
+                        p_text = str(p.get("text") or "")
+                    else:
+                        p_name, p_text = "", str(p)
+                    if len(p_text) > 20000:
+                        return _json({"ok": False, "error": "bad_ram_connections",
+                                      "message": f"{name} 的权限表过长"}, 400)
+                    policy_docs.append({"name": p_name, "text": p_text})
+                parsed = parse_policy_documents([p["text"] for p in policy_docs])
                 if parsed["errors"]:
                     return _json({"ok": False, "error": "bad_ram_connections",
                                   "message": f"{name}：" + "；".join(parsed["errors"].values()),
@@ -1220,11 +1269,14 @@ class WebApp:
                 entries.append({
                     "id": str(raw.get("id") or "") or _new_id("rc"),
                     "name": name,
+                    "vendor": vendor,
                     "enabled": bool(raw.get("enabled", True)),
                     "region": region,
+                    "regions": [str(r) for r in regions],
+                    "note": note,
                     "access_key_id": ak,
                     "access_key_secret": sk,
-                    "policies": [str(p) for p in policies],
+                    "policies": policy_docs,
                     "assets": [str(a) for a in assets],
                 })
             self._meta_set("ram_connections", json.dumps(entries, ensure_ascii=False))

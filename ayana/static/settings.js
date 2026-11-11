@@ -470,130 +470,331 @@ async function settingsNotifications(context) {
 async function settingsCloud(context) {
   context.root.innerHTML = "";
   context.root.appendChild(settingsDescription(
-    "阿里云 RAM 云管：一个账户一条接入（账户 × 地域），权限表粘贴 RAM 策略源码，可绑定已有资产。边界=你授的 RAM 策略；清单外不执行、无权限不重试。密钥只保存不回显。"));
-  const [saved, assetsReply] = await Promise.all([
-    api("/api/settings/global"),
-    api("/api/assets").catch(() => null),
-  ]);
-  if (!context.active()) return;
-  if (!saved || !saved.ok) { context.root.appendChild(settingsDescription("配置加载失败，请重试。")); return; }
-  const assetOptions = (assetsReply && assetsReply.ok && assetsReply.assets) || [];
-  const conns = (saved.ram_connections || []).map((c) => ({ ...c, policies: (c.policies || []).slice(), assets: (c.assets || []).slice() }));
-
-  const deriveActions = (texts) => {
-    const allow = [];
-    try {
-      for (const text of texts) {
-        if (!(text || "").trim()) continue;
-        const doc = JSON.parse(text);
-        const stmts = Array.isArray(doc.Statement) ? doc.Statement : [doc.Statement];
-        for (const stmt of stmts) {
-          if (!stmt || String(stmt.Effect || "Allow").toLowerCase() === "deny") continue;
-          const actions = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
-          for (const a of actions) if (a) allow.push(String(a));
-        }
-      }
-    } catch (_) { /* 输入中间态不打断 */ }
-    return allow;
-  };
-
+    "云管 RAM 是多账户管理页面：一个云账户一条接入，凭据、权限表、资产绑定、启停状态彼此独立。权限表是 Ayana 本地执行约束，不修改云端 RAM 授权；实际操作须同时满足云端权限、本地权限表和 Agent 执行策略。密钥不回显、不记录日志，保存后生效。"));
   const listWrap = el("div", { class: "form-col" });
-
-  const renderEntry = (entry, index) => {
-    const box = el("div", { class: "settings-card form-col" });
-    box.appendChild(el("h3", { text: `接入 ${index + 1}` }));
-    const name = settingsInput(`ram-name-${index}`, "text", entry.name || "", { placeholder: "如 主账号-香港" });
-    box.appendChild(settingsField("名称", name, "调用时用 connection 指定；同名取先者。"));
-    const enabled = el("input", { id: `ram-enabled-${index}`, type: "checkbox" });
-    enabled.checked = entry.enabled !== false;
-    box.appendChild(settingsField("启用", enabled));
-    const region = settingsInput(`ram-region-${index}`, "text", entry.region || "", { placeholder: "cn-hongkong" });
-    box.appendChild(settingsField("Region", region, "轻量服务器所在地域 ID；swas-open 每个请求都带 RegionId。"));
-    const keyId = settingsInput(`ram-ak-${index}`, "text", "", {
-      placeholder: entry.access_key_set ? "已保存；留空保留" : "AccessKey ID",
-    });
-    box.appendChild(settingsField("AccessKey ID", keyId));
-    const keySecret = settingsInput(`ram-sk-${index}`, "password", "", {
-      autocomplete: "new-password",
-      placeholder: entry.access_key_set ? "已保存；留空保留" : "AccessKey Secret",
-    });
-    box.appendChild(settingsField("AccessKey Secret", keySecret));
-    const policy = el("textarea", { rows: 8, placeholder: '{\n  "Version": "1",\n  "Statement": [ { "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*" } ]\n}' });
-    policy.value = (entry.policies || [])[0] || "";
-    box.appendChild(settingsField("权限表", policy, "粘贴 RAM 策略源码；Effect=Allow 收动作、Deny 扣减。"));
-    const assetSel = el("select", { multiple: true, size: Math.min(6, Math.max(3, assetOptions.length)) });
-    assetOptions.forEach((a) => {
-      const opt = el("option", { value: a.id, text: `${a.id}${a.display_name && a.display_name !== a.id ? " · " + a.display_name : ""}` });
-      if ((entry.assets || []).includes(a.id)) opt.selected = true;
-      assetSel.appendChild(opt);
-    });
-    box.appendChild(settingsField("绑定资产", assetSel, "按住 Ctrl/Command 多选；调用时用 asset_id 自动选中此接入。"));
-    const derived = el("p", { class: "muted small" });
-    const renderDerived = () => {
-      const actions = entry.allow || [];
-      derived.textContent = actions.length ? `解析出 ${actions.length} 个动作：${actions.join("、")}` : "尚未填权限表。";
-    };
-    renderDerived();
-    box.appendChild(derived);
-    const remove = el("button", { class: "btn", type: "button", text: "删除此接入", onclick: () => {
-      conns.splice(index, 1); renderAll(); context.setDirty(true);
-    } });
-    box.appendChild(remove);
-    [name, region, keyId, keySecret, policy].forEach((node) => node.addEventListener("input", () => {
-      entry.name = name.value; entry.region = region.value.trim();
-      entry._ak = keyId.value.trim(); entry._sk = keySecret.value.trim();
-      entry.policies = [policy.value];
-      entry.allow = deriveActions(entry.policies);
-      renderDerived();
-      context.setDirty(true);
-    }));
-    [enabled, assetSel].forEach((node) => node.addEventListener("change", () => {
-      entry.enabled = enabled.checked;
-      entry.assets = Array.from(assetSel.selectedOptions || []).map((o) => o.value);
-      context.setDirty(true);
-    }));
-    return box;
-  };
-
-  const renderAll = () => {
-    listWrap.innerHTML = "";
-    conns.forEach((entry, index) => listWrap.appendChild(renderEntry(entry, index)));
-  };
-  renderAll();
   context.root.appendChild(listWrap);
-  context.root.appendChild(el("button", {
-    class: "btn", type: "button", text: "添加账户",
-    onclick: () => { conns.push({ enabled: true, policies: [], assets: [] }); renderAll(); context.setDirty(true); },
-  }));
+  const addButton = el("button", { class: "btn primary", type: "button", text: "添加账户" });
+  context.root.appendChild(addButton);
 
-  context.button("保存", async () => {
-    const payload = {
-      ram_connections: conns.map((c) => ({
-        id: c.id || "",
-        name: (c.name || "").trim(),
-        enabled: c.enabled !== false,
-        region: (c.region || "").trim(),
-        policies: (c.policies || []).map((p) => (p || "").trim()).filter(Boolean),
-        assets: c.assets || [],
-        access_key_id: c._ak || "",
-        access_key_secret: c._sk || "",
-      })),
+  let assets = [];
+  let conns = [];
+
+  const load = async () => {
+    const [saved, assetsReply] = await Promise.all([
+      api("/api/settings/global"),
+      api("/api/assets").catch(() => null),
+    ]);
+    if (!context.active()) return false;
+    if (!saved || !saved.ok) { context.feedback("配置加载失败，请重试。", true); return false; }
+    assets = (assetsReply && assetsReply.ok && assetsReply.assets) || [];
+    conns = (saved.ram_connections || []).map((c) => ({
+      ...c,
+      policies: (c.policies || []).map((p) => ({ name: p.name || "", text: p.text || "" })),
+      assets: (c.assets || []).slice(),
+      regions: (c.regions || []).slice(),
+    }));
+    renderList();
+    return true;
+  };
+
+  const renderList = () => {
+    listWrap.innerHTML = "";
+    if (!conns.length) {
+      listWrap.appendChild(settingsDescription("还没有云账户，点「添加账户」创建一条接入。"));
+      return;
+    }
+    conns.forEach((entry, index) => {
+      const row = el("button", {
+        class: "settings-card form-col", type: "button", style: "text-align:left;cursor:pointer",
+        onclick: () => openRamEditor(entry, index),
+      });
+      row.appendChild(el("h3", { text: entry.name || "(未命名账户)" }));
+      row.appendChild(el("p", {
+        class: "muted small",
+        text: `${entry.vendor === "aliyun" ? "阿里云" : entry.vendor} · ${entry.region || "地域自动发现"} · ${entry.enabled ? "启用" : "停用"} · 资产 ${entry.assets.length} 个 · 权限表 ${entry.policies.length} 份`
+          + (entry.note ? `\n${entry.note}` : ""),
+      }));
+      listWrap.appendChild(row);
+    });
+  };
+
+  const toPayload = (entry) => ({
+    id: entry.id || "",
+    name: (entry.name || "").trim(),
+    vendor: entry.vendor || "aliyun",
+    enabled: entry.enabled !== false,
+    region: (entry.region || "").trim(),
+    regions: entry.regions || [],
+    note: entry.note || "",
+    policies: (entry.policies || []).map((p) => ({ name: (p.name || "").trim(), text: p.text || "" })),
+    assets: entry.assets || [],
+    access_key_id: entry._ak || "",
+    access_key_secret: entry._sk || "",
+  });
+
+  const persist = async () => {
+    const reply = await api("/api/settings/global", {
+      method: "POST",
+      body: JSON.stringify({ ram_connections: conns.map(toPayload) }),
+    });
+    if (reply && reply.ok) {
+      conns = (reply.ram_connections || []).map((c) => ({
+        ...c,
+        policies: (c.policies || []).map((p) => ({ name: p.name || "", text: p.text || "" })),
+        assets: (c.assets || []).slice(),
+        regions: (c.regions || []).slice(),
+      }));
+      renderList();
+      return true;
+    }
+    context.feedback((reply && (reply.message || reply.error)) || "保存失败，请重试。", true);
+    return false;
+  };
+
+  function openRamEditor(entry, index) {
+    const isNew = index == null;
+    const draft = isNew
+      ? { name: "", vendor: "aliyun", enabled: true, region: "", regions: [], note: "", policies: [{ name: "权限表 1", text: "" }], assets: [], access_key_set: false, _ak: "", _sk: "" }
+      : { ...entry, _ak: "", _sk: "" };
+
+    const wrap = el("div", { class: "form-col" });
+
+    // ── 1. 基本信息 ──
+    const basic = settingsCard("基本信息");
+    const name = settingsInput("ram-ed-name", "text", draft.name || "", { placeholder: "如 主账号-香港" });
+    basic.appendChild(settingsField("账户名称", name));
+    const vendor = el("select", { id: "ram-ed-vendor" });
+    [["aliyun", "阿里云"]].forEach(([value, label]) => {
+      const opt = el("option", { value, text: label });
+      if ((draft.vendor || "aliyun") === value) opt.selected = true;
+      vendor.appendChild(opt);
+    });
+    basic.appendChild(settingsField("云厂商", vendor));
+    const enabled = el("input", { id: "ram-ed-enabled", type: "checkbox" });
+    enabled.checked = draft.enabled !== false;
+    basic.appendChild(settingsField("启停状态", enabled, "停用后该账户的云操作一律拒绝。"));
+    const keyId = settingsInput("ram-ed-ak", "text", "", {
+      placeholder: draft.access_key_set ? "已保存；留空保留" : "AccessKey ID",
+    });
+    basic.appendChild(settingsField("AccessKey ID", keyId));
+    const keySecret = settingsInput("ram-ed-sk", "password", "", {
+      autocomplete: "new-password",
+      placeholder: draft.access_key_set ? "已保存；留空保留" : "AccessKey Secret",
+    });
+    basic.appendChild(settingsField("AccessKey Secret", keySecret));
+    const region = settingsInput("ram-ed-region", "text", draft.region || "", {
+      placeholder: "留空 = 自动发现", list: "ram-ed-region-options",
+    });
+    const regionOptions = el("datalist", { id: "ram-ed-region-options" });
+    (draft.regions || []).forEach((r) => regionOptions.appendChild(el("option", { value: r })));
+    basic.appendChild(settingsField("地域", region, "留空默认自动发现；连接测试可回填。"));
+    basic.appendChild(regionOptions);
+    const note = el("textarea", { id: "ram-ed-note", rows: 2, placeholder: "备注（仅本地展示）" });
+    note.value = draft.note || "";
+    basic.appendChild(settingsField("备注", note));
+    wrap.appendChild(basic);
+
+    // ── 2. 权限表 ──
+    const policyCard = settingsCard("权限表", "可添加多份；每份可命名、粘贴/编辑 RAM JSON。仅本地执行约束，不改云端授权。");
+    const policyWrap = el("div", { class: "form-col" });
+    const renderPolicies = () => {
+      policyWrap.innerHTML = "";
+      draft.policies.forEach((policy, pIndex) => {
+        const box = el("div", { class: "form-col" });
+        const pName = settingsInput(`ram-ed-pname-${pIndex}`, "text", policy.name || "", { placeholder: `权限表 ${pIndex + 1}` });
+        box.appendChild(settingsField(`权限表 ${pIndex + 1} 名称`, pName));
+        const text = el("textarea", { rows: 8, placeholder: '{\n  "Version": "1",\n  "Statement": [ { "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*" } ]\n}' });
+        text.value = policy.text || "";
+        const status = el("p", { class: "muted small" });
+        const validate = () => {
+          try {
+            const doc = JSON.parse(text.value.trim() || "{}");
+            const stmts = Array.isArray(doc.Statement) ? doc.Statement : [doc.Statement];
+            const actions = [];
+            for (const stmt of stmts) {
+              if (!stmt || String(stmt.Effect || "Allow").toLowerCase() === "deny") continue;
+              const list = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
+              for (const a of list) if (a) actions.push(String(a));
+            }
+            status.className = "small";
+            status.textContent = text.value.trim() ? `校验通过，解析出 ${actions.length} 个动作。` : "空权限表。";
+          } catch (err) {
+            status.className = "error";
+            status.textContent = "JSON 校验失败：" + err.message;
+          }
+        };
+        pName.addEventListener("input", () => { policy.name = pName.value; });
+        text.addEventListener("input", () => { policy.text = text.value; });
+        const row = el("div", { class: "settings-toolbar" }, [
+          el("button", { class: "btn", type: "button", text: "校验", onclick: validate }),
+          el("button", {
+            class: "btn", type: "button", text: "格式化",
+            onclick: () => {
+              try {
+                text.value = JSON.stringify(JSON.parse(text.value.trim()), null, 2);
+                policy.text = text.value;
+                validate();
+              } catch (err) {
+                status.className = "error";
+                status.textContent = "JSON 校验失败：" + err.message;
+              }
+            },
+          }),
+          el("button", {
+            class: "btn", type: "button", text: "删除",
+            onclick: () => { draft.policies.splice(pIndex, 1); if (!draft.policies.length) draft.policies.push({ name: "权限表 1", text: "" }); renderPolicies(); },
+          }),
+        ]);
+        box.appendChild(settingsField("RAM JSON", text));
+        box.appendChild(row);
+        box.appendChild(status);
+        policyWrap.appendChild(box);
+      });
     };
-    context.setBusy(true);
-    try {
-      const reply = await api("/api/settings/global", { method: "POST", body: JSON.stringify(payload) });
-      if (!context.active()) return;
-      if (reply && reply.ok) {
-        const next = (reply.ram_connections || []).map((c) => ({ ...c, policies: (c.policies || []).slice(), assets: (c.assets || []).slice() }));
-        conns.splice(0, conns.length, ...next);
-        renderAll();
-        context.setDirty(false);
-        context.feedback("已保存，MCP 侧即时生效。");
-      } else {
-        context.feedback((reply && (reply.message || reply.error)) || "保存失败，请重试。", true);
-      }
-    } finally { context.setBusy(false); }
-  }, true);
+    renderPolicies();
+    policyCard.appendChild(policyWrap);
+    policyCard.appendChild(el("button", {
+      class: "btn", type: "button", text: "添加权限表",
+      onclick: () => {
+        draft.policies.push({ name: `权限表 ${draft.policies.length + 1}`, text: "" });
+        renderPolicies();
+      },
+    }));
+    wrap.appendChild(policyCard);
+
+    // ── 3. 资产绑定 ──
+    const assetCard = settingsCard("资产绑定", "展示 Ayana 已有资产，勾选即绑定；同一资产可绑定多个账户，云操作须明确目标账户。");
+    const search = settingsInput("ram-ed-asset-search", "text", "", { placeholder: "搜索资产 ID / 名称" });
+    assetCard.appendChild(search);
+    const assetList = el("div", { class: "form-col", style: "max-height:220px;overflow:auto" });
+    const renderAssets = () => {
+      assetList.innerHTML = "";
+      const q = (search.value || "").trim().toLowerCase();
+      assets.forEach((a) => {
+        const label = `${a.id}${a.display_name && a.display_name !== a.id ? " · " + a.display_name : ""}`;
+        if (q && !label.toLowerCase().includes(q)) return;
+        const box = el("input", { type: "checkbox" });
+        box.checked = draft.assets.includes(a.id);
+        box.addEventListener("change", () => {
+          if (box.checked) { if (!draft.assets.includes(a.id)) draft.assets.push(a.id); }
+          else draft.assets = draft.assets.filter((x) => x !== a.id);
+          renderAssetCount();
+        });
+        assetList.appendChild(el("label", { text: label }, [box]));
+      });
+    };
+    const assetCount = el("p", { class: "muted small" });
+    const renderAssetCount = () => { assetCount.textContent = `已绑定 ${draft.assets.length} 个资产`; };
+    search.addEventListener("input", renderAssets);
+    renderAssets();
+    renderAssetCount();
+    assetCard.appendChild(assetList);
+    assetCard.appendChild(assetCount);
+    wrap.appendChild(assetCard);
+
+    // ── 4. 连接测试 ──
+    const testCard = settingsCard("连接测试", "测试凭据、发现地域、按权限表查询云端能力；不落库、不改配置。");
+    const testResult = el("p", { class: "muted small" });
+    const testBtn = el("button", {
+      class: "btn", type: "button", text: "连接测试",
+      onclick: async () => {
+        testBtn.disabled = true;
+        testResult.className = "muted small";
+        testResult.textContent = "测试中…";
+        try {
+          const reply = await api("/api/settings/ram/test", {
+            method: "POST",
+            body: JSON.stringify({
+              entry: {
+                id: draft.id || "",
+                name: draft.name || "测试",
+                vendor: vendor.value,
+                region: region.value.trim(),
+                note: note.value,
+                enabled: true,
+                policies: draft.policies.map((p) => ({ name: p.name, text: p.text })),
+                assets: draft.assets,
+                access_key_id: keyId.value.trim(),
+                access_key_secret: keySecret.value.trim(),
+              },
+            }),
+          });
+          if (!reply || !reply.ok) {
+            testResult.className = "error";
+            testResult.textContent = (reply && (reply.message || reply.error)) || "连接测试失败。";
+            return;
+          }
+          const t = reply.test || {};
+          const caps = t.capabilities || {};
+          const regionLine = (t.regions || []).length
+            ? `发现地域 ${(t.regions || []).join("、")}`
+            : "未发现地域列表";
+          testResult.className = "small";
+          testResult.textContent = `凭据 ✓ · ${regionLine} · 云端能力：允许 ${(caps.allowed || []).length}、拒绝 ${(caps.denied || []).length}`
+            + ((caps.allowed || []).length ? `（${caps.allowed.slice(0, 6).join("、")}${caps.allowed.length > 6 ? " …" : ""}）` : "");
+          if (!region.value.trim() && t.region_used) {
+            region.value = t.region_used;
+            (t.regions || []).forEach((r) => {
+              if (!regionOptions.querySelector(`option[value="${r}"]`)) regionOptions.appendChild(el("option", { value: r }));
+            });
+            draft.regions = t.regions || [];
+          }
+        } catch (_) {
+          testResult.className = "error";
+          testResult.textContent = "请求未完成，请重试。";
+        } finally {
+          testBtn.disabled = false;
+        }
+      },
+    });
+    testCard.appendChild(testBtn);
+    testCard.appendChild(testResult);
+    wrap.appendChild(testCard);
+
+    showModal(isNew ? "添加账户" : `账户 · ${draft.name || "(未命名)"}`, [wrap]);
+
+    // ── 底部动作 ──
+    const footer = $("modal") && $("modal").querySelector(".modal-card > .modal-actions");
+    const closeBtn = el("button", { class: "btn", type: "button", text: "取消", onclick: () => closeModal() });
+    const delBtn = el("button", { class: "btn", type: "button", text: isNew ? "" : "删除此账户" });
+    if (!isNew) {
+      let armed = false;
+      delBtn.addEventListener("click", async () => {
+        if (!armed) { armed = true; delBtn.textContent = "确认删除？再点一次"; return; }
+        conns.splice(index, 1);
+        await persist();
+        closeModal();
+      });
+    } else {
+      delBtn.classList.add("hidden");
+    }
+    const saveBtn = el("button", {
+      class: "btn primary", type: "button", text: "保存",
+      onclick: async () => {
+        saveBtn.disabled = true;
+        try {
+          draft.name = name.value;
+          draft.vendor = vendor.value;
+          draft.enabled = enabled.checked;
+          draft.region = region.value.trim();
+          draft.note = note.value;
+          draft._ak = keyId.value.trim();
+          draft._sk = keySecret.value.trim();
+          if (isNew) conns.push(draft);
+          else conns[index] = draft;
+          if (await persist()) closeModal();
+          else if (isNew) conns.pop();
+        } finally {
+          saveBtn.disabled = false;
+        }
+      },
+    });
+    if (footer) [delBtn, closeBtn, saveBtn].forEach((b) => footer.appendChild(b));
+    else wrap.appendChild(saveBtn);
+  }
+
+  addButton.addEventListener("click", () => openRamEditor(null, null));
+  await load();
 }
 
 async function settingsAbout(context) {

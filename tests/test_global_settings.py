@@ -129,7 +129,7 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Prometheus", data["prometheus_hint"])
 
     async def test_ram_settings_round_trip_masks_secrets(self):
-        policy = json.dumps({
+        policy_text = json.dumps({
             "Version": "1",
             "Statement": [{"Effect": "Allow", "Action": ["swas-open:ListInstances", "swas-open:RebootInstance"],
                            "Resource": "*"}],
@@ -137,8 +137,10 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         resp = await self.webapp.api_settings_global_post(
             self._req({
                 "ram_connections": [
-                    {"name": "主账号-香港", "enabled": True, "region": "cn-hongkong",
-                     "policies": [policy], "assets": ["sora"],
+                    {"name": "主账号-香港", "vendor": "aliyun", "enabled": True,
+                     "region": "cn-hongkong", "regions": ["cn-hongkong", "cn-beijing"],
+                     "note": "轻量机", "assets": ["sora"],
+                     "policies": [{"name": "权限表 1", "text": policy_text}],
                      "access_key_id": "LTAI-example-id", "access_key_secret": "super-secret-value"},
                 ],
             })
@@ -148,7 +150,11 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         conns = data["ram_connections"]
         self.assertEqual(len(conns), 1)
         self.assertEqual(conns[0]["name"], "主账号-香港")
+        self.assertEqual(conns[0]["vendor"], "aliyun")
+        self.assertEqual(conns[0]["note"], "轻量机")
+        self.assertEqual(conns[0]["regions"], ["cn-hongkong", "cn-beijing"])
         self.assertEqual(conns[0]["assets"], ["sora"])
+        self.assertEqual(conns[0]["policies"], [{"name": "权限表 1", "text": policy_text}])
         self.assertEqual(conns[0]["allow"], ["swas-open:ListInstances", "swas-open:RebootInstance"])
         self.assertTrue(conns[0]["access_key_set"])
         self.assertTrue(conns[0]["id"])
@@ -158,7 +164,8 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         # 同 id 空凭据保留已保存值
         resp = await self.webapp.api_settings_global_post(
             self._req({"ram_connections": [{"id": conns[0]["id"], "name": "主账号-香港",
-                                            "region": "cn-beijing", "policies": [policy], "assets": []}]})
+                                            "region": "cn-beijing", "policies": [{"name": "权限表 1", "text": policy_text}],
+                                            "assets": []}]})
         )
         data = json.loads(resp.text)
         self.assertTrue(data["ok"], data)
@@ -167,12 +174,32 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ram_connections_reject_invalid_entries(self):
         resp = await self.webapp.api_settings_global_post(
-            self._req({"ram_connections": [{"name": "x", "policies": ["{not json"]}]}))
+            self._req({"ram_connections": [{"name": "x", "policies": [{"name": "p", "text": "{not json"}]}]}))
         data = json.loads(resp.text)
         self.assertFalse(data["ok"])
         self.assertEqual(data["error"], "bad_ram_connections")
         resp = await self.webapp.api_settings_global_post(
             self._req({"ram_connections": [{"name": "", "policies": []}]}))
+        data = json.loads(resp.text)
+        self.assertFalse(data["ok"])
+        resp = await self.webapp.api_settings_global_post(
+            self._req({"ram_connections": [{"name": "x", "vendor": "aws", "policies": []}]}))
+        data = json.loads(resp.text)
+        self.assertFalse(data["ok"])
+
+    async def test_ram_test_endpoint_reports_result(self):
+        from unittest.mock import patch
+
+        fake = {"credential_ok": True, "regions": ["cn-hongkong"], "region_used": "cn-hongkong",
+                "capabilities": {"checked": 1, "allowed": ["swas-open:ListInstances"], "denied": [], "errors": {}}}
+        with patch("ayana.ram.run_connection_test", return_value=fake):
+            resp = await self.webapp.api_settings_ram_test(
+                self._req({"entry": {"name": "t", "access_key_id": "a", "access_key_secret": "b"}},
+                          path="/api/settings/ram/test"))
+        data = json.loads(resp.text)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["test"]["regions"], ["cn-hongkong"])
+        resp = await self.webapp.api_settings_ram_test(self._req({}, path="/api/settings/ram/test"))
         data = json.loads(resp.text)
         self.assertFalse(data["ok"])
 
