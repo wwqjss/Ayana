@@ -15,6 +15,8 @@
   --ok: #48c99a;
   --warn: #e8ad58;
   --bad: #e66b72;
+  --info: #5aa7ff;
+  --block: #f08c4a;
   --unknown: #929ba7;
   --r-card: 8px;
   --r-modal: 12px;
@@ -209,6 +211,8 @@ main.workspace { padding: 20px 24px 40px; flex: 1; overflow-x: hidden; width: 10
 .ov-tile .ov-tile-value.warn { color: var(--warn); }
 .ov-tile .ov-tile-value.bad { color: var(--bad); }
 .ov-tile .ov-tile-value.dim { color: var(--unknown); }
+.ov-tile .ov-tile-value.info { color: var(--info); }
+.ov-tile .ov-tile-value.block { color: var(--block); }
 
 .ov-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card); padding: 16px 18px; margin-bottom: var(--s3); }
 .ov-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
@@ -279,6 +283,8 @@ main.workspace { padding: 20px 24px 40px; flex: 1; overflow-x: hidden; width: 10
 .badge.ok { background: rgba(72,201,154,.15); color: var(--ok); }
 .badge.bad { background: rgba(230,107,114,.15); color: var(--bad); }
 .badge.warn { background: rgba(232,173,88,.15); color: var(--warn); }
+.badge.info { background: rgba(90,167,255,.15); color: var(--info); }
+.badge.block { background: rgba(240,140,74,.15); color: var(--block); }
 .badge.dim { background: rgba(146,155,167,.12); color: var(--unknown); }
 .badge.err { background: rgba(230,107,114,.15); color: var(--bad); }
 

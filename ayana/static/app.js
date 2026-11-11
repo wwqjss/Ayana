@@ -1206,15 +1206,22 @@ async function renderOverview() {
     ]);
     root.appendChild(head);
 
-    /* 指标条：系统健康 / 活跃事件 / 待处理 / Agent */
-    const agentRunning = sessions.some((s) => {
-      const rs = String(s.remote_status || s.status || "");
-      return rs === "running" || rs === "active" || rs === "busy";
-    });
-    let agentVal = { text: "未接入", cls: "dim" };
-    if (sessions.length) agentVal = { text: "就绪", cls: "ok" };
-    if (agentRunning) agentVal = { text: "执行中", cls: "warn" };
-    if (humanN) agentVal = { text: "需人工", cls: "bad" };
+    /* 指标条：系统健康 / 活跃事件 / 待处理 / Agent（六态） */
+    const ag = res.agent_state || null;
+    let agentVal;
+    if (ag && ag.label) {
+      agentVal = { text: ag.label, cls: ag.cls || "" };
+    } else {
+      // 兼容旧后端：缺失 agent_state 时才回退 remote_status 粗判
+      const agentRunning = sessions.some((s) => {
+        const rs = String(s.remote_status || s.status || "");
+        return rs === "running" || rs === "active" || rs === "busy";
+      });
+      agentVal = { text: "未接入", cls: "dim" };
+      if (sessions.length) agentVal = { text: "就绪", cls: "ok" };
+      if (agentRunning) agentVal = { text: "执行中", cls: "warn" };
+      if (humanN) agentVal = { text: "需人工", cls: "bad" };
+    }
     const tile = (label, value, cls) => el("div", { class: "ov-tile" }, [
       el("div", { class: "ov-tile-label", text: label }),
       el("div", { class: "ov-tile-value " + cls, text: value }),
@@ -1278,19 +1285,25 @@ async function renderOverview() {
     if (!sessions.length) {
       act.appendChild(el("div", { class: "ov-empty", text: "暂无最近任务记录。" }));
     } else {
-      const statusText = { open: "进行中", active: "进行中", running: "执行中", done: "已完成", closed: "已完成", archived: "已归档", paused: "已暂停", failed: "失败" };
       sessions.slice(0, 3).forEach((s) => {
-        const st = String(s.status || "open");
-        const cls = (st === "open" || st === "active" || st === "running") ? "ok" : st === "failed" ? "bad" : "dim";
+        // 任务态是事实源；会话 status=open 不等于 Agent 在跑
+        const ts = String(s.task_state || "");
+        const label = s.task_state_label
+          || { open: "待命", active: "待命", running: "任务执行中", done: "已完成", closed: "已完成", archived: "已归档", paused: "已暂停", failed: "失败" }[String(s.status || "open")]
+          || s.status || "";
+        const cls = (ts === "running" || ts === "queued") ? "info"
+          : (ts === "interrupted" || ts === "unknown") ? "block"
+          : ts === "failed" ? "bad" : ts === "idle" ? "ok" : "dim";
+        const busy = (ts === "running" || ts === "queued");
         act.appendChild(el("div", {
           class: "ov-row", onclick: () => activateTab("agent", ""),
         }, [
-          el("div", { class: "ov-row-icon", text: (st === "open" || st === "active" || st === "running") ? "◉" : "✓", style: "color:var(--ok)" }),
+          el("div", { class: "ov-row-icon", text: busy ? "◉" : "✓", style: busy ? "color:var(--info)" : "color:var(--ok)" }),
           el("div", { class: "ov-row-main" }, [
             el("div", { class: "ov-row-title", text: s.title || "(未命名会话)" }),
-            el("div", { class: "ov-row-sub", text: `${statusText[st] || st}${s.open_incident_count ? " · 关联事件 " + s.open_incident_count : ""}` }),
+            el("div", { class: "ov-row-sub", text: `${label}${s.open_incident_count ? " · 关联事件 " + s.open_incident_count : ""}` }),
           ]),
-          badge(statusText[st] || st, cls),
+          badge(label, cls),
         ]));
       });
     }

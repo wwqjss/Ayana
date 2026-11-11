@@ -2396,6 +2396,14 @@ class WebApp:
             check_items=check_items,
             alert_items=alert_items,
         )
+        from .agent_state import compute_agent_state
+
+        auto_inv = getattr(self.incidents, "auto_investigator", None)
+        agent_state = compute_agent_state(
+            self.db,
+            autonomy_enabled=bool(auto_inv and getattr(auto_inv, "config", None)
+                                  and getattr(auto_inv.config, "enabled", False)),
+        )
         quiet = not need and not open_inc and not pending_actions and not unknown_actions
         data = {
             "ok": True,
@@ -2408,6 +2416,7 @@ class WebApp:
             "unknown_actions": len(unknown_actions),
             "sources": sources,
             "health_ratio": health_ratio,
+            "agent_state": agent_state,
             "quiet": quiet,
             "node_watch": self.nodewatch.overview_summary() if self.nodewatch else {"level": "off", "peers": []},
         }
