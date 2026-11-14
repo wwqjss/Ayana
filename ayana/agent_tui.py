@@ -506,8 +506,6 @@ class AgentTuiManager:
 
     async def release_idle_viewports(self, idle_seconds: float = 120.0) -> list[str]:
         """Attach memory is leased: quiet viewports release after idle_seconds."""
-        from .duty_session import DutySessionManager
-        duty = DutySessionManager(self.db)
         released: list[str] = []
         now = time.time()
         rows = self.db.query(
@@ -517,11 +515,24 @@ class AgentTuiManager:
         for raw in rows:
             sid = raw["session_id"]
             try:
-                if duty.deletion_blockers(sid):
-                    continue
+                # 展示回收与业务悬挂解耦：恢复悬挂、写台账未核销等不阻止回收
+                # （引擎与 remote 绑定保留，可随时重挂）。仅人类接管、在连窗口和
+                # 真正活跃的执行（运行中回执 / 派发中提交）继续拦截。
                 if float(raw["control_expires_at"] or 0) > now:
                     continue
                 if any(c.get("session_id") == sid for c in self._connections.values()):
+                    continue
+                if self.db.query_one(
+                    "SELECT 1 FROM agent_runtime_receipts WHERE session_id=?"
+                    " AND status IN ('accepted','pending','queued','running') LIMIT 1", (sid,)):
+                    continue
+                if self.db.query_one(
+                    "SELECT 1 FROM agent_native_submissions WHERE session_id=?"
+                    " AND state='submitting' LIMIT 1", (sid,)):
+                    continue
+                live = self.db.query_one(
+                    "SELECT receipt_status FROM agent_runtime_bindings WHERE session_id=?", (sid,))
+                if live and (live["receipt_status"] or "") in ("accepted", "pending", "queued", "running"):
                     continue
                 last = max(float(raw["updated_at"] or 0), float(raw["last_activity_at"] or 0), self._activity.get(sid, 0.0))
                 if now - last < idle_seconds:

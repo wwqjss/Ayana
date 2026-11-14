@@ -436,15 +436,18 @@ def classify_shell_command(command: str) -> str:
     # the first executable. Single-command compatibility continues below.
     if any(c in command for c in ";|&<>$`\n\r\0(){}\\"):
         return "unknown"
-    first = re.split(r"\s+", command.strip(), maxsplit=1)[0]
     # 去掉可能的 sudo/env 前缀
     parts = re.split(r"\s+", command.strip())
     i = 0
     while i < len(parts) and parts[i] in ("sudo", "env", "command", "nice", "ionice", "stdbuf"):
         i += 1
     if i < len(parts):
-        prog = parts[i]
-        rest = parts[i + 1:]
+        argv = parts[i:]
+        prog, rest = argv[0], argv[1:]
+        # 严格参数语法是只读证明的唯一来源：只按程序名放行会让
+        # date --set / curl -X DELETE 等改写型参数整体被当成读命令。
+        if readonly_command(argv):
+            return "read"
         if prog in _SHELL_WRITE_VERBS:
             return "write"
         if prog in _SHELL_WRITE_TOKENS and rest:
@@ -454,22 +457,72 @@ def classify_shell_command(command: str) -> str:
                 return "write"
             if prog in ("rm", "mv", "cp", "chmod", "chown", "dd", "install", "mkfs", "mount", "umount", "kill", "killall", "pkill", "useradd", "userdel", "usermod", "passwd", "crontab"):
                 return "write"
+        if prog == "systemctl":
+            verb = rest[0].lower() if rest else ""
+            if verb in _SHELL_WRITE_VERBS:
+                return "write"
+            if verb in ("status", "is-active", "is-enabled", "is-failed", "show", "list-units", "list-timers", "cat", "list-unit-files", "show-property"):
+                return "read"
+            return "unknown"
+        if prog in ("ip", "ifconfig"):
+            return "read" if _shell_ip_readonly(prog, rest) else "unknown"
+        # 其余仅当程序本身没有写型参数空间时才可仅凭名称判读；
+        # date/curl/wget/ps/top/df/ss 等要么走严格语法，要么按未知进入受控写流程。
         if prog in (
-            "uptime", "date", "hostname", "uname", "whoami", "id", "pwd",
-            "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "wc",
-            "ps", "top", "df", "du", "free", "ss", "netstat", "ip", "ifconfig",
-            "systemctl", "journalctl", "dmesg", "env", "printenv", "which",
-            "stat", "file", "lsof", "dig", "ping", "traceroute", "curl", "wget",
+            "pwd", "cat", "head", "tail", "grep", "egrep", "fgrep", "wc",
+            "du", "dmesg", "env", "printenv", "which",
+            "stat", "file", "lsof", "dig", "traceroute",
             "test", "true", "false", "echo", "printf", "sha256sum", "md5sum",
         ):
-            # systemctl 非写动词 → read；其它白名单 → read
-            if prog == "systemctl" and rest:
-                verb = rest[0].lower()
-                if verb in _SHELL_WRITE_VERBS:
-                    return "write"
-                if verb in ("status", "is-active", "is-enabled", "is-failed", "show", "list-units", "list-timers", "cat", "list-unit-files", "show-property"):
-                    return "read"
-                return "unknown"
             return "read"
         return "unknown"
     return "unknown"
+
+
+_IP_SAFE_OPTIONS = frozenset({
+    "-4", "-6", "-s", "-ss", "-d", "-j", "-br", "-o", "-t", "-n", "-r",
+    "-V", "-h", "--version", "--help",
+})
+_IP_SHOW_OBJECTS = frozenset({
+    "addr", "address", "link", "route", "rule", "ntable", "maddr", "mroute", "tunnel",
+})
+_IP_WRITE_COMMANDS = frozenset({
+    "add", "del", "delete", "change", "replace", "set", "flush", "restore", "exec",
+})
+_IFCONFIG_SHOW_FLAGS = frozenset({"-a", "-s", "-v", "-u", "--help", "--version"})
+
+
+def _shell_ip_readonly(prog: str, args: list[str]) -> bool:
+    """ip/ifconfig 仅展示类调用判读；无法证明只读的一律拒绝。
+
+    ip link set / ip addr add / ifconfig eth0 … 这类改写调用不得因为
+    程序名在读白名单里就走读通道。
+    """
+    if prog == "ifconfig":
+        return all(a in _IFCONFIG_SHOW_FLAGS for a in args)
+    tokens = list(args)
+    i = 0
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] in {"-f", "-l"}:
+            i += 2
+            continue
+        if tokens[i] not in _IP_SAFE_OPTIONS:
+            return False
+        i += 1
+    if i >= len(tokens):
+        return True
+    obj = tokens[i]
+    i += 1
+    if obj not in _IP_SHOW_OBJECTS:
+        return False
+    rest = tokens[i:]
+    if not rest:
+        return True
+    cmd = rest[0]
+    if any(a in _IP_WRITE_COMMANDS for a in rest):
+        return False
+    if cmd in {"show", "list"}:
+        return True
+    if obj == "route" and cmd == "get":
+        return True
+    return False

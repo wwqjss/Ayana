@@ -597,17 +597,41 @@ class CheckService:
             "INSERT INTO check_results(check_id, at, ok, state, detail) VALUES(?,?,?,?,?)",
             (check["id"], t, 1 if ok else 0, state, detail),
         )
-        # 超阈值 → 事件
+        # 超阈值 → 事件。streak>=thr 即触发：首次建告警失败（如 upsert_episode 异常）
+        # 时不会因 streak 已越过 thr 而永久漏建，后续失败会幂等补齐。
         thr = int(check.get("fail_threshold") or 2)
-        if streak == thr or (not ok and streak == 1 and thr == 1):
+        if not ok and streak >= thr:
             await self._raise_alert(check, detail=detail, streak=streak)
         if ok:
             # Also repair an earlier missed source transition on subsequent
             # successes; _resolve_alert emits nothing when there is no episode.
             await self._resolve_alert(check)
 
+    def _note_alert_failure(self, check: dict[str, Any], detail: str, exc: BaseException) -> None:
+        """告警创建失败必须留痕；streak>=thr 会在下一次失败时重试补齐。"""
+        try:
+            self.db.audit(
+                "system",
+                "check_monitor",
+                "check_alert_create_failed",
+                asset_id=check.get("asset_id") or "",
+                detail={
+                    "check_id": check.get("id"),
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                    "detail": (detail or "")[:200],
+                    "retry": "fail_streak>=fail_threshold will retry on next failure",
+                },
+                channel="monitor",
+            )
+        except Exception:
+            pass
+
     async def _raise_alert(self, check: dict[str, Any], *, detail: str, streak: int) -> None:
-        """写入 alert_episodes 并收敛为 Incident，发通知。"""
+        """写入 alert_episodes 并收敛为 Incident，发通知。
+
+        按指纹幂等：episode 已存在时只补齐缺口（如重建 Incident），不重复发事件/通知。
+        任何一步失败都记录原因并留给下一次 streak>=thr 的失败重试，不再整体静默吞掉。
+        """
         from .alertmanager import fingerprint_of, upsert_episode
 
         alertname = f"CheckFailed_{check.get('kind')}"
@@ -622,7 +646,7 @@ class CheckService:
         fp = fingerprint_of(labels)
         t = now()
         try:
-            ep_id, _created, _prev, _new = upsert_episode(
+            ep_id, created, _prev, _new = upsert_episode(
                 self.db,
                 source_id="ayana_check",
                 fingerprint=fp,
@@ -635,26 +659,34 @@ class CheckService:
                 alertname=alertname,
                 asset_id=check.get("asset_id") or "",
             )
-            inc_id = ""
-            if self.incidents:
-                try:
-                    inc_id = self.incidents.upsert_from_episode(ep_id) or ""
-                except Exception:
-                    inc_id = ""
+        except Exception as exc:
+            self._note_alert_failure(check, detail, exc)
+            return
+        inc_id = ""
+        if self.incidents:
+            try:
+                inc_id = self.incidents.upsert_from_episode(ep_id) or ""
+            except Exception as exc:
+                self._note_alert_failure(check, detail, exc)
+        if not created:
+            # episode 已在告警中：本次只是重复失败，补齐 Incident 即可，不重复告警。
+            return
+        try:
             ev_id = self.db.event(
                 "check_failed",
                 f"检查失败 {labels['asset']}/{labels['check']}",
                 incident_id=inc_id,
                 payload={"check_id": check.get("id"), "detail": detail, "streak": streak},
             )
-            if self.notifier and ev_id:
-                body = f"[{labels['severity']}] 检查失败 {labels['asset']}/{labels['check']}: {detail}"
-                try:
-                    self.notifier.enqueue_for_event(ev_id, body=body, typ="check_failed")
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        except Exception as exc:
+            self._note_alert_failure(check, detail, exc)
+            return
+        if self.notifier and ev_id:
+            body = f"[{labels['severity']}] 检查失败 {labels['asset']}/{labels['check']}: {detail}"
+            try:
+                self.notifier.enqueue_for_event(ev_id, body=body, typ="check_failed")
+            except Exception as exc:
+                self._note_alert_failure(check, detail, exc)
 
     async def _resolve_alert(self, check: dict[str, Any]) -> None:
         """Resolve only this check's current episode using persisted source evidence."""

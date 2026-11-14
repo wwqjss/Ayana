@@ -173,6 +173,72 @@ class CheckRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.pass_check(check)
         self.assertEqual(self.incident(check)["outcome"], "closed_unverified")
 
+    async def test_missed_alert_creation_is_retried_and_recorded(self):
+        # 阈值触发时 upsert_episode 失败不得永久漏告警（GPTAstra 复现项）：
+        # 后续失败仍应幂等补齐 episode，并记录失败原因。
+        check = self.checks.create_check(
+            asset_id="host", kind="service", name="worker", params={"unit": "worker"},
+            fail_threshold=2, actor="t",
+        )
+        real_upsert = __import__("ayana.alertmanager", fromlist=["upsert_episode"]).upsert_episode
+        calls = {"n": 0}
+
+        def flaky_upsert(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("simulated upsert_episode failure")
+            return real_upsert(*args, **kwargs)
+
+        with patch("ayana.alertmanager.upsert_episode", side_effect=flaky_upsert):
+            self.transport.result = NTResult(ok=False, output="inactive", returncode=3)
+            # 第 1 次失败：未达阈值
+            await self.checks.run_one(self.checks.get_check(check["id"]))
+            self.assertIsNone(self.db.query_one(
+                "SELECT id FROM alert_episodes WHERE json_extract(annotations_json,'$.check_id')=?",
+                (check["id"],),
+            ))
+            # 第 2 次失败：达阈值但建告警异常（被模拟）
+            await self.checks.run_one(self.checks.get_check(check["id"]))
+            self.assertIsNone(self.db.query_one(
+                "SELECT id FROM alert_episodes WHERE json_extract(annotations_json,'$.check_id')=?",
+                (check["id"],),
+            ))
+            failed_audit = self.db.query_one(
+                "SELECT id FROM audit_log WHERE entry='check_alert_create_failed'"
+            )
+            self.assertIsNotNone(failed_audit)
+            # 第 3 次失败：streak 仍 >= 阈值，必须重试补齐
+            await self.checks.run_one(self.checks.get_check(check["id"]))
+        episode = self.db.query_one(
+            "SELECT * FROM alert_episodes WHERE json_extract(annotations_json,'$.check_id')=?",
+            (check["id"],),
+        )
+        self.assertIsNotNone(episode)
+        self.assertEqual(dict(episode)["status"], "firing")
+        self.assertEqual(self.checks.get_check(check["id"])["fail_streak"], 3)
+        incident = self.db.query_one("SELECT id FROM incidents WHERE id=?", (dict(episode)["incident_id"],))
+        self.assertIsNotNone(incident)
+        # 只允许一次事件，补齐路径不得重复告警
+        events = self.db.query("SELECT id FROM events WHERE type='check_failed'")
+        self.assertEqual(len(events), 1)
+
+    async def test_repeat_failures_after_alert_do_not_duplicate_events(self):
+        check = self.checks.create_check(
+            asset_id="host", kind="service", name="worker", params={"unit": "worker"},
+            fail_threshold=2, actor="t",
+        )
+        self.transport.result = NTResult(ok=False, output="inactive", returncode=3)
+        for _ in range(5):
+            await self.checks.run_one(self.checks.get_check(check["id"]))
+        self.assertEqual(self.checks.get_check(check["id"])["fail_streak"], 5)
+        episodes = self.db.query(
+            "SELECT id FROM alert_episodes WHERE json_extract(annotations_json,'$.check_id')=?",
+            (check["id"],),
+        )
+        self.assertEqual(len(episodes), 1)
+        events = self.db.query("SELECT id FROM events WHERE type='check_failed'")
+        self.assertEqual(len(events), 1)
+
 
 class CheckAccountGroupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

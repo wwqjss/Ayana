@@ -215,17 +215,33 @@ class NativeTurns:
                     continue
                 parent_id=context.get("parent_id") or context["candidate"].get("parentMessageID")
                 new=[m for m in messages if (m.get("info") or {}).get("role")=="assistant" and m["info"].get("parentID")==parent_id and m["info"].get("id") not in context["before_ids"]]
-                if not new:continue
-                latest=max(new,key=lambda m:(m["info"].get("time") or {}).get("created",0));info=latest["info"]
-                completed=_assistant_finished(info)
                 if status.get("type")!="idle":continue
-                if completed:
-                    outcome="failed" if info.get("error") else "completed"
-                else:
+                outcome="";info=None
+                if new:
+                    latest=max(new,key=lambda m:(m["info"].get("time") or {}).get("created",0));info=latest["info"]
+                    if _assistant_finished(info):
+                        outcome="failed" if info.get("error") else "completed"
+                if not outcome:
+                    # 原父消息下没有可判终态的新回复时，用可靠证据收敛，不再永久等待：
+                    # ① 最新未完成回复仍是恢复候选（等待中）；② 原恢复候选已消失（轮次结束）；
+                    # ③ 后续输入已推进并终态（恢复被替代）；④ 用户已暂停且运行时空闲（主动停止）。
                     recovery=await client._request("GET","/session/"+row["remote_session_id"]+"/recovery")
                     options=recovery.get("candidates",[]) if isinstance(recovery,dict) else recovery if isinstance(recovery,list) else []
-                    if not any(c.get("assistantMessageID")==info.get("id") for c in options if isinstance(c,dict)):continue
-                    outcome="cancelled"
+                    if info is not None and any(c.get("assistantMessageID")==info.get("id") for c in options if isinstance(c,dict)):
+                        outcome="cancelled"
+                    else:
+                        cand=context.get("candidate") or {}
+                        target_key="assistantMessageID" if cand.get("kind")=="assistant" else "userMessageID"
+                        target_id=cand.get(target_key)
+                        candidate_present=any(isinstance(c,dict) and c.get(target_key)==target_id for c in options) if target_id else False
+                        superseded=bool(self.db.query_one(
+                            "SELECT 1 FROM agent_native_submissions WHERE session_id=? AND kind IN ('prompt','automatic')"
+                            " AND created_at>? AND state IN ('completed','failed','cancelled')",(sid,row["created_at"])))
+                        session=self.duty.get(sid) or {}
+                        stopped=bool(session.get("paused_at"))
+                        if not candidate_present or superseded or (stopped and not new):
+                            outcome="cancelled"
+                if not outcome:continue
                 self.finish(sid,row["submission_id"],outcome)
                 pending=self.db.query_one("SELECT 1 FROM agent_runtime_receipts WHERE session_id=? AND status IN ('accepted','pending','queued','running','unknown')",(sid,))
                 remaining=self.db.query_one("SELECT 1 FROM agent_native_submissions WHERE session_id=? AND state IN ('submitting','recovering','unknown')",(sid,))

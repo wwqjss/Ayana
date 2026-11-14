@@ -247,6 +247,49 @@ class NativeLifecycleTests(Fixture,unittest.IsolatedAsyncioTestCase):
         await self.turns.reconcile(self.manager)
         self.assertEqual(self.db.query_one("SELECT state FROM agent_native_submissions")[0],"recovering")
         self.assertFalse(any(e["title"]=="原生恢复已完成。" for e in self.duty.events(self.manual)))
+    async def test_recovery_converges_when_candidate_disappeared(self):
+        # 原父消息下再也不会有新最终回复时，恢复候选消失是可靠终态证据，
+        # 提交必须收敛，不能永久停在 recovering（GPTAstra 线上悬挂项）。
+        await self.manager.recover_session(self.manual,{})
+        self.assertEqual(self.db.query_one("SELECT state FROM agent_native_submissions WHERE kind='recovery'")[0],"recovering")
+        original_request=self.native._request
+        async def request(method,path,**kwargs):
+            if method=="GET":return {"candidates":[]}
+            return await original_request(method,path,**kwargs)
+        self.native._request=request
+        await self.turns.reconcile(self.manager)
+        self.assertEqual(self.db.query_one("SELECT state FROM agent_native_submissions WHERE kind='recovery'")[0],"cancelled")
+        self.assertEqual(self.db.query_one("SELECT state FROM agent_runtime_bindings WHERE session_id=?",(self.manual,))[0],"idle")
+    async def test_recovery_converges_when_superseded_by_newer_turn(self):
+        # 后续输入推进到其他父消息后，原父消息下不会再来回复；
+        # 新轮次终态即证明恢复被替代，必须收敛。
+        await self.manager.recover_session(self.manual,{})
+        t=time.time()
+        self.db.execute(
+            "INSERT INTO agent_native_submissions(session_id,submission_id,kind,state,created_at,updated_at,remote_session_id,payload_json)"
+            " VALUES(?,?, 'prompt','completed',?,?,?,?)",
+            (self.manual,"sub_later",t+10,t+10,"ses_manual","{}"))
+        await self.turns.reconcile(self.manager)
+        self.assertEqual(self.db.query_one("SELECT state FROM agent_native_submissions WHERE kind='recovery'")[0],"cancelled")
+    async def test_recovery_converges_when_user_stopped(self):
+        # 用户暂停且运行时空闲、父消息下无新回复：主动停止，收敛而不是永久等待。
+        await self.manager.recover_session(self.manual,{})
+        self.duty.pause_session(self.manual,actor="admin")
+        await self.turns.reconcile(self.manager)
+        self.assertEqual(self.db.query_one("SELECT state FROM agent_native_submissions WHERE kind='recovery'")[0],"cancelled")
+    async def test_stuck_recovery_submission_does_not_pin_idle_viewport(self):
+        # 恢复悬挂不得阻止终端展示回收（引擎与绑定保留，可重挂）。
+        from unittest.mock import AsyncMock,Mock
+        await self.manager.recover_session(self.manual,{})
+        self.manager.release_control(self.manual,"admin","conn")
+        self.manager._connections.clear();self.manager._activity.clear()
+        self.db.execute("UPDATE duty_sessions SET last_activity_at=? WHERE id=?",(time.time()-600,self.manual))
+        self.db.execute("UPDATE agent_runtime_bindings SET remote_session_id=?,tmux_name='ayana-stuck',pane_id='%9',pane_pid=5,pane_started_at='s',updated_at=?,receipt_status='recovering' WHERE session_id=?",(self.rid,time.time()-600,self.manual))
+        self.manager._pane=AsyncMock(return_value={"pane_id":"%9","pane_pid":5,"pane_started_at":"s"})
+        self.manager._tmux=Mock(return_value=SimpleNamespace(returncode=0,stdout="frame"))
+        released=await self.manager.release_idle_viewports(idle_seconds=120)
+        self.assertIn(self.manual,released)
+        self.assertIsNone(self.db.query_one("SELECT tmux_name FROM agent_runtime_bindings WHERE session_id=?",(self.manual,))[0])
     async def test_control_transfer_during_recovery_preflight_prevents_dispatch(self):
         original_messages=self.native.messages
         async def messages(*args,**kwargs):

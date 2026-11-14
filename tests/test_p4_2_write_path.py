@@ -109,6 +109,45 @@ class TestClassifyShell(unittest.TestCase):
         cls2 = classify_shell_command("ls; rm -rf /")
         self.assertIn(cls2, ("write", "unknown"))
 
+    def test_mutation_args_on_read_looking_programs_are_not_read(self):
+        # 程序名在历史读白名单里，不代表任意参数都只读：
+        # date --set / curl -X DELETE / ip link set 必须挡住（GPTAstra 复现项）。
+        for cmd in (
+            "date --set=2026-01-01",
+            "date -s 2026-01-01",
+            "curl -q -X DELETE http://example.com/x",
+            "curl -q -X POST http://example.com/x",
+            "curl -q -T /etc/passwd http://example.com/x",
+            "ip link set eth0 down",
+            "ip addr add 10.0.0.1/24 dev eth0",
+            "ip route add default via 10.0.0.1",
+            "ip addr del 10.0.0.1/24 dev eth0",
+            "ip netns exec default reboot",
+            "wget http://example.com/x -O /tmp/x",
+            "ifconfig eth0 down",
+            "ifconfig eth0 10.0.0.1",
+        ):
+            with self.subTest(command=cmd):
+                self.assertNotEqual(classify_shell_command(cmd), "read")
+
+    def test_read_forms_of_same_programs_still_read(self):
+        for cmd in (
+            "date",
+            "date -u",
+            "date --iso-8601=seconds",
+            "curl -q -fsS https://example.com/health",
+            "curl -q -I https://example.com/health",
+            "ip addr show",
+            "ip link show",
+            "ip route show",
+            "ip route get 1.1.1.1",
+            "ip -s link show",
+            "ifconfig",
+            "ifconfig -a",
+        ):
+            with self.subTest(command=cmd):
+                self.assertEqual(classify_shell_command(cmd), "read", cmd)
+
 
 class TestMcpControlledWrite(unittest.TestCase):
     def setUp(self):
@@ -261,6 +300,110 @@ class TestMcpControlledWrite(unittest.TestCase):
         self.assertNotEqual(out.get("error"), "approval_required")
         self.assertTrue(self.transport.calls)
         self.assertTrue(out.get("action_key"))
+
+
+class TestReadChannelCannotSmuggleWrites(unittest.TestCase):
+    """读通道不得绕过写管控：分类兜底收紧 + 最终派发点会话状态检查。"""
+
+    def setUp(self):
+        self.tmp, self.db = make_db()
+        self.transport = FakeTransport()
+        self.bridge = SessionBridge(self.db)
+        self.tools = OpsTools(
+            OpsContext(
+                transport=self.transport,
+                prom=MagicMock(),
+                incidents=MagicMock(),
+                knowledge=MagicMock(),
+                db=self.db,
+                session_bridge=self.bridge,
+            )
+        )
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_read_channel_rejects_mutation_looking_commands(self):
+        for cmd in (
+            "ip link set eth0 down",
+            "curl -q -X DELETE http://example.com/x",
+            "date --set=2026-01-01",
+            "wget http://example.com/x -O /tmp/x",
+        ):
+            with self.subTest(command=cmd):
+                with self.assertRaises(Exception) as cm:
+                    asyncio.run(
+                        self.tools.call(
+                            "host.exec",
+                            {"asset_id": "nerv", "command": cmd, "channel": "read"},
+                        )
+                    )
+                self.assertEqual(getattr(cm.exception, "code", ""), "write_not_allowed_on_read_channel")
+        self.assertEqual(self.transport.calls, [])
+
+    def test_paused_session_blocks_read_dispatch(self):
+        from ayana.duty_session import DutySessionManager
+
+        duty = DutySessionManager(self.db)
+        sid = duty.create(origin="manual")["session_id"]
+        duty.set_runtime_state(sid, "idle")
+        self.db.execute("UPDATE duty_sessions SET paused_at=? WHERE id=?", (now(), sid))
+        tools = self.tools._with_authority(sid)
+        with self.assertRaises(Exception) as cm:
+            asyncio.run(
+                tools.call(
+                    "host.exec",
+                    {"asset_id": "nerv", "command": "uptime", "channel": "read"},
+                )
+            )
+        self.assertEqual(getattr(cm.exception, "code", ""), "session_paused")
+        self.assertEqual(self.transport.calls, [])
+
+    def test_ram_query_rejects_write_action(self):
+        self.tools.ctx.ram = MagicMock()
+        with self.assertRaises(Exception) as cm:
+            asyncio.run(
+                self.tools.call(
+                    "ram.query",
+                    {"product": "ecs", "action": "RebootInstance", "connection": "main",
+                     "params": {"InstanceId": "i-1"}},
+                )
+            )
+        self.assertEqual(getattr(cm.exception, "code", ""), "ram_query_rejects_write")
+        self.tools.ctx.ram.call.assert_not_called()
+
+    def test_ram_query_allows_read_action(self):
+        fake = MagicMock()
+        fake.call.return_value = {"ok": True, "action": "ecs:ListInstances", "data": {}}
+        self.tools.ctx.ram = fake
+        out = asyncio.run(
+            self.tools.call(
+                "ram.query",
+                {"product": "ecs", "action": "ListInstances", "connection": "main"},
+            )
+        )
+        self.assertTrue(out["ok"])
+        self.assertTrue(fake.call.call_args.kwargs.get("readonly_ctx"))
+
+    def test_paused_session_blocks_ram_query(self):
+        from ayana.duty_session import DutySessionManager
+
+        duty = DutySessionManager(self.db)
+        sid = duty.create(origin="manual")["session_id"]
+        duty.set_runtime_state(sid, "idle")
+        self.db.execute("UPDATE duty_sessions SET paused_at=? WHERE id=?", (now(), sid))
+        self.tools.ctx.ram = MagicMock()
+        tools = self.tools._with_authority(sid)
+        with self.assertRaises(Exception) as cm:
+            asyncio.run(
+                tools.call(
+                    "ram.query",
+                    {"product": "ecs", "action": "ListInstances", "connection": "main"},
+                )
+            )
+        self.assertEqual(getattr(cm.exception, "code", ""), "session_paused")
+        self.tools.ctx.ram.call.assert_not_called()
 
 
 if __name__ == "__main__":

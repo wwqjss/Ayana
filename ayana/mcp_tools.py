@@ -75,6 +75,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "在资产上执行通用 shell 命令（调查与变更统一入口）。"
             "权限=目标机 SSH 账户。所有用途使用会话选定账号组，未指定时继承全局默认。"
             "channel=write(默认)|read 仅标注用途，不切换账号组。"
+            "云主机防火墙、安全组或端口放行查询，先用 ram.capabilities 核对云侧入口，存在对应云接入时优先通过 ram.query 查询云侧规则。"
+            "明确指定 ufw/iptables 等主机防火墙时使用本工具。"
         ),
         "inputSchema": {
             "type": "object",
@@ -400,6 +402,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "name": "ram.capabilities",
         "description": (
             "查看 RAM 云管能力面：操作者权限表（RAM 策略源码）解析出的动作清单。"
+            "返回接入账户、绑定资产、地域及有效动作，云主机防火墙或安全组查询先据此选择目标账户与云产品。"
             "只在清单内行动；清单外的动作不要尝试。"
         ),
         "inputSchema": {"type": "object", "properties": {}},
@@ -410,7 +413,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "调用阿里云 OpenAPI（诊断入口）。product=swas-open/ecs/vpc/rds/cms/ram 等，action 如 ListInstances。"
             "权限=目标接入的权限表∩云端 RAM 策略；无权限直接返回 denied，不重试、不改参绕过。"
             "必须用 connection 明确指定目标账户（同一资产可绑定多个账户，不做隐式挑选）。"
-            "只读上下文仅允许只读动作。"
+            "云防火墙查询先匹配资产与地域、实例。轻量应用服务器用 swas-open 的 ListRegions/ListInstances 发现目标，"
+            "再用 ListFirewallRules 查询，params 传 RegionId 和 InstanceId。ECS 按能力清单查询实例及安全组。"
+            "本工具严格只读：仅允许 List/Describe/Get/Query/Head 类动作；变更类动作请用 ram.exec 走受控写流程。"
         ),
         "inputSchema": {
             "type": "object",
@@ -645,9 +650,10 @@ class OpsTools:
             raise McpToolError("not_configured", "RAM 接入未装配")
         return ram
 
-    def _ram_call(self, args: dict[str, Any]) -> dict[str, Any]:
-        from .ram import RamError
+    def _ram_call(self, args: dict[str, Any], *, force_readonly: bool = False) -> dict[str, Any]:
+        from .ram import RamError, is_read_action
 
+        self._require_session_active()
         product = str(args.get("product") or "").strip()
         action = str(args.get("action") or "").strip()
         connection = str(args.get("connection") or "").strip()
@@ -658,11 +664,18 @@ class OpsTools:
         params = args.get("params") or {}
         if not isinstance(params, dict):
             raise McpToolError("bad_request", "params 必须是对象")
+        if force_readonly and not is_read_action(action):
+            raise McpToolError(
+                "ram_query_rejects_write",
+                f"ram.query 仅允许只读动作（List/Describe/Get/Query/Head）；{action} 会改变云资源，"
+                "请改用 ram.exec 走受控写流程（含会话状态检查与写台账）。",
+                {"action": f"{product}:{action}", "next_step": "use_ram_exec"},
+            )
         try:
             return self._ram().call(
                 product, action, params,
                 version=str(args.get("version") or ""),
-                readonly_ctx=bool(getattr(self.ctx, "readonly", False)),
+                readonly_ctx=force_readonly or bool(getattr(self.ctx, "readonly", False)),
                 connection=connection,
             )
         except RamError as e:
@@ -672,7 +685,7 @@ class OpsTools:
         return {"ok": True, **self._ram().capabilities()}
 
     async def ram_query(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._ram_call(args)
+        return self._ram_call(args, force_readonly=True)
 
     async def ram_exec(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._ram_call(args)
@@ -682,6 +695,7 @@ class OpsTools:
     async def host_exec(self, args: dict[str, Any]) -> dict[str, Any]:
         from .msgentry import classify_shell_command
 
+        self._require_session_active()
         asset_id = str(args.get("asset_id") or "").strip()
         command = args.get("command")
         if not asset_id:
@@ -1244,6 +1258,16 @@ class OpsTools:
         }
 
     # ---- final architecture: autonomous action / ops / config ----
+
+    def _require_session_active(self) -> None:
+        """最终派发点统一检查：暂停/删除中的会话不得再派发任何执行（含读通道）。"""
+        authority = getattr(self.ctx, "effective_permissions", {})
+        if authority.get("lifecycle_block"):
+            raise McpToolError(
+                authority["lifecycle_block"],
+                "当前会话已暂停或正在删除；请在原会话明确恢复后继续。",
+                {"effective_permissions": authority},
+            )
 
     def _require_write_mode(self, tool: str) -> None:
         authority = getattr(self.ctx,"effective_permissions",{})
