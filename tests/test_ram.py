@@ -157,6 +157,54 @@ class EndpointTests(unittest.TestCase):
         client = AliyunRpcClient("AK", "SK", region="cn-beijing", fetch=fetch)
         self.assertEqual(client.endpoint_host("ecs"), "ecs.cn-beijing.aliyuncs.com")
 
+    def test_swas_request_region_controls_host_and_signature(self):
+        fetch = self.registry_fetch({"endpoints": [
+            {"regionId": "cn-hangzhou", "public": "swas.cn-hangzhou.aliyuncs.com"},
+            {"regionId": "cn-hongkong", "public": "swas.cn-hongkong.aliyuncs.com"},
+        ]})
+        for default_region in ("", "cn-hangzhou"):
+            with self.subTest(default_region=default_region):
+                client = AliyunRpcClient("AK", "SK", region=default_region, fetch=fetch)
+                url = urlsplit(client.build_url("swas-open", "2020-06-01", "ListInstances",
+                                                {"RegionId": "cn-hongkong"}))
+                self.assertEqual(url.hostname, "swas.cn-hongkong.aliyuncs.com")
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                signature = query.pop("Signature")
+                self.assertEqual(query["RegionId"], "cn-hongkong")
+                self.assertEqual(signature, sign("SK", query))
+
+    def test_swas_without_registry_can_discover_regions_and_query_instances(self):
+        fetch = FakeFetch({"": OSError("registry unavailable")})
+        client = AliyunRpcClient("AK", "SK", fetch=fetch)
+        discovery = urlsplit(client.build_url("swas-open", "2020-06-01", "ListRegions"))
+        self.assertEqual(discovery.hostname, "swas.cn-hangzhou.aliyuncs.com")
+        self.assertNotIn("RegionId", parse_qs(discovery.query))
+        instances = urlsplit(client.build_url("swas-open", "2020-06-01", "ListInstances",
+                                              {"RegionId": "cn-guangzhou"}))
+        self.assertEqual(instances.hostname, "swas.cn-guangzhou.aliyuncs.com")
+
+    def test_swas_resource_queries_require_valid_region_before_network(self):
+        fetch = FakeFetch({})
+        client = AliyunRpcClient("AK", "SK", fetch=fetch)
+        for action in ("ListInstances", "ListFirewallRules"):
+            with self.subTest(action=action):
+                with self.assertRaises(RamError) as cm:
+                    client.request("swas-open", "2020-06-01", action)
+                self.assertEqual(cm.exception.code, "region_required")
+        with self.assertRaises(RamError) as cm:
+            client.request("swas-open", "2020-06-01", "ListInstances", {"RegionId": "cn/hangzhou"})
+        self.assertEqual(cm.exception.code, "bad_region")
+        self.assertFalse(fetch.calls)
+
+    def test_malformed_registry_falls_back_to_swas_endpoint(self):
+        for payload in (None, [], {"endpoints": "invalid"},
+                        {"endpoint": {"host": "invalid"}},
+                        {"endpoints": [{"regionId": "cn-hangzhou", "public": []}]}):
+            with self.subTest(payload=payload):
+                client = AliyunRpcClient("AK", "SK", region="cn-hangzhou",
+                                         fetch=self.registry_fetch(payload))
+                self.assertEqual(client.endpoint_host("swas-open"), "swas.cn-hangzhou.aliyuncs.com")
+
     def test_registry_lookup_cached_per_product_region(self):
         calls = []
         base = self.registry_fetch({"type": "regional", "endpoints": [
@@ -194,6 +242,9 @@ class ConnectionTestTests(unittest.TestCase):
         self.assertTrue(result["credential_ok"])
         self.assertEqual(result["regions"], ["cn-hongkong", "cn-beijing"])
         self.assertEqual(result["region_used"], "cn-hongkong")  # 留空默认取发现结果
+        probe = next(urlsplit(url) for url in fetch.calls if "Action=ListInstances&" in url)
+        self.assertEqual(probe.hostname, "swas.cn-hongkong.aliyuncs.com")
+        self.assertEqual(parse_qs(probe.query)["RegionId"], ["cn-hongkong"])
         caps = result["capabilities"]
         self.assertIn("swas-open:ListInstances", caps["allowed"])
         self.assertIn("swas-open:DescribeMonitorData", caps["allowed"])
@@ -286,6 +337,33 @@ class RamAccessTests(unittest.TestCase):
     def test_readonly_ctx_allows_read_actions(self):
         ram, _ = self.access(self.entry("t", policies=[AGENT_QLY_POLICY]))
         self.assertTrue(ram.call("swas-open", "ListInstances", {}, connection="t", readonly_ctx=True)["ok"])
+
+    def test_firewall_query_keeps_product_policy_and_uses_requested_region(self):
+        policy = json.dumps({"Statement": [{
+            "Effect": "Allow", "Action": ["swas-open:ListFirewallRules"], "Resource": "*",
+        }]})
+        rules = {"FirewallRules": [{"Port": "443", "RuleProtocol": "TCP"}]}
+        ram, fetch = self.access(self.entry("t", policies=[policy]), responses={
+            "": OSError("registry unavailable"),
+            "ListFirewallRules": (200, json.dumps(rules).encode()),
+        })
+        result = ram.call("swas-open", "ListFirewallRules",
+                          {"RegionId": "cn-hongkong", "InstanceId": "test-instance"},
+                          connection="t", readonly_ctx=True)
+        self.assertEqual(result["data"], rules)
+        self.assertEqual(result["action"], "swas-open:ListFirewallRules")
+        url = urlsplit(fetch.calls[-1])
+        self.assertEqual(url.hostname, "swas.cn-hongkong.aliyuncs.com")
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        signature = query.pop("Signature")
+        self.assertEqual(query["RegionId"], "cn-hongkong")
+        self.assertEqual(query["InstanceId"], "test-instance")
+        self.assertEqual(signature, sign("SECRET", query))
+        calls_before = len(fetch.calls)
+        with self.assertRaises(RamError) as cm:
+            ram.call("swas", "ListFirewallRules", {}, connection="t", readonly_ctx=True)
+        self.assertEqual(cm.exception.code, "not_in_capabilities")
+        self.assertEqual(len(fetch.calls), calls_before)
 
     def test_disabled_entry_rejects(self):
         ram, _ = self.access(self.entry("t", policies=[AGENT_QLY_POLICY], enabled=False))

@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import base64
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -171,20 +172,25 @@ def fetch_endpoint_registry(product: str, *,
         data = json.loads(text or "{}")
     except Exception:  # noqa: BLE001 — 注册表不可用时退回模板
         return {}
-    payload = (data or {}).get("data") or {}
+    payload = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(payload, dict):
+        return {}
     by_region: dict[str, str] = {}
     regions: list[str] = []
-    for e in payload.get("endpoints") or []:
+    endpoints = payload.get("endpoints")
+    for e in endpoints if isinstance(endpoints, list) else ():
         if not isinstance(e, dict):
             continue
-        host = str(e.get("public") or e.get("endpoint") or "")
+        host = e.get("public") or e.get("endpoint")
         rid = str(e.get("regionId") or "")
-        if host and rid and rid not in by_region:
+        if isinstance(host, str) and host and rid and rid not in by_region:
             by_region[rid] = host
             regions.append(rid)
     central = ""
     if not by_region:
-        central = str(payload.get("endpoint") or payload.get("public") or "")
+        host = payload.get("endpoint") or payload.get("public")
+        if isinstance(host, str):
+            central = host
     return {"by_region": by_region, "regions": regions, "central": central}
 
 
@@ -209,20 +215,27 @@ class AliyunRpcClient:
         except urllib.error.HTTPError as e:
             return int(e.code), e.read()
 
-    def endpoint_host(self, product: str) -> str:
+    def endpoint_host(self, product: str, *, region: str | None = None) -> str:
         """端点主机：注册表优先，模板兜底。"""
-        key = (product, self.region)
+        region = self.region.strip() if region is None else region
+        if region and (len(region) > 63 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", region)):
+            raise RamError("bad_region", "阿里云地域 ID 格式错误")
+        product = product.lower()
+        key = (product, region)
         if key in self._endpoint_cache:
             return self._endpoint_cache[key]
         info = fetch_endpoint_registry(product, fetch=self._fetch)
         host = ""
         if info:
-            host = info["by_region"].get(self.region) or info.get("central") or ""
-            if not host and info["by_region"] and not self.region:
+            host = info["by_region"].get(region) or info.get("central") or ""
+            if not host and info["by_region"] and not region:
                 host = next(iter(info["by_region"].values()))
         if not host:
-            product = (product or "").lower()
-            host = f"{product}.{self.region}.aliyuncs.com" if self.region else f"{product}.aliyuncs.com"
+            if product == "swas-open":
+                # ListRegions 可从杭州端点引导发现，无需在请求里传 RegionId。
+                host = f"swas.{region or 'cn-hangzhou'}.aliyuncs.com"
+            else:
+                host = f"{product}.{region}.aliyuncs.com" if region else f"{product}.aliyuncs.com"
         self._endpoint_cache[key] = host
         return host
 
@@ -238,13 +251,19 @@ class AliyunRpcClient:
             "Timestamp": _iso_now(),
             "Action": action,
         }
-        if self.region:
-            query["RegionId"] = self.region
         for k, v in (params or {}).items():
             if v is not None:
                 query[str(k)] = v
+        region = str(query.get("RegionId") or self.region).strip()
+        if region:
+            query["RegionId"] = region
+        elif product == "swas-open" and action in ("ListInstances", "ListFirewallRules"):
+            raise RamError("region_required", "请在账户设置中填写实例所在地域，或在 params 中传入 RegionId")
+        else:
+            query.pop("RegionId", None)
+        host = self.endpoint_host(product, region=region)
         query["Signature"] = sign(self.access_key_secret, query)
-        return f"https://{self.endpoint_host(product)}/?{urllib.parse.urlencode(query)}"
+        return f"https://{host}/?{urllib.parse.urlencode(query)}"
 
     def request(self, product: str, version: str, action: str,
                 params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -361,7 +380,7 @@ def run_connection_test(entry: dict[str, Any], *,
                     result["region_used"] = regions[0]
                 break
         except RamError as exc:
-            if exc.code in ("auth_failed", "network"):
+            if exc.code in ("auth_failed", "network", "bad_region"):
                 result["auth_error"] = exc.message
                 raise
             # denied / api_error 均说明请求已通过签名与鉴权栈
@@ -374,6 +393,7 @@ def run_connection_test(entry: dict[str, Any], *,
     denied: list[str] = []
     errors: dict[str, str] = {}
     seen: set[str] = set()
+    probe_params = {"RegionId": result["region_used"]} if result["region_used"] else {}
     for key in e["allow"]:
         if "*" in key or ":" not in key or key in seen:
             continue
@@ -384,7 +404,7 @@ def run_connection_test(entry: dict[str, Any], *,
         if len(seen) > CAPABILITY_PROBE_CAP:
             break
         try:
-            client.request(product, PRODUCT_VERSIONS.get(product, ""), action, {})
+            client.request(product, PRODUCT_VERSIONS.get(product, ""), action, probe_params)
             allowed.append(key)
         except RamError as exc:
             if exc.code == "denied":

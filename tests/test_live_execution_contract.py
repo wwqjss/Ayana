@@ -51,6 +51,19 @@ class LiveExecutionContractTests(unittest.TestCase):
         self.assertIn("真实 incident_id", DEFAULT_CONSTRAINTS)
         self.assertIn("该工单当前代次", DEFAULT_CONSTRAINTS)
 
+    def test_cloud_firewall_guidance_is_visible_before_host_execution(self):
+        for requirement in ("云资源与防火墙调查", "ayana_asset_list", "ayana_ram_capabilities",
+                            "ayana_ram_query", "用户未指定层级", "主机侧目标", "RegionId",
+                            "ListInstances", "ListFirewallRules", "ECS", "实例未匹配", "覆盖范围"):
+            self.assertIn(requirement, DEFAULT_CONSTRAINTS)
+        specs = {spec["name"]: spec for spec in TOOL_SPECS}
+        for tool in ("host.exec", "ram.capabilities", "ram.query"):
+            self.assertIn("防火墙", specs[tool]["description"])
+        self.assertIn("ram.capabilities", specs["host.exec"]["description"])
+        self.assertIn("ram.query", specs["host.exec"]["description"])
+        self.assertIn("绑定资产", specs["ram.capabilities"]["description"])
+        self.assertIn("ListFirewallRules", specs["ram.query"]["description"])
+
     def test_progress_guidance_requests_public_facts_without_repeated_logs_or_reasoning(self):
         for requirement in ("简短中文", "关键阶段", "失败原因", "下一步", "内部思考", "验证依据", "无需逐次复述工具日志"):
             self.assertIn(requirement, MANAGED_EXECUTION_PROMPT)
