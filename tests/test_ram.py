@@ -338,6 +338,30 @@ class RamAccessTests(unittest.TestCase):
         ram, _ = self.access(self.entry("t", policies=[AGENT_QLY_POLICY]))
         self.assertTrue(ram.call("swas-open", "ListInstances", {}, connection="t", readonly_ctx=True)["ok"])
 
+    def test_params_cannot_override_action_or_signature_fields(self):
+        # 授权检查用 action 参数，签名动作必须一致：params 不得覆盖 Action/版本/签名字段。
+        policy = json.dumps({"Statement": [{
+            "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*",
+        }]})
+        ram, fetch = self.access(self.entry("t", policies=[policy]))
+        for reserved in ("Action", "Version", "AccessKeyId", "Signature", "SignatureNonce", "Timestamp"):
+            with self.subTest(param=reserved):
+                with self.assertRaises(RamError) as cm:
+                    ram.call("swas-open", "ListInstances",
+                             {reserved: "StopInstance"}, connection="t", readonly_ctx=True)
+                self.assertEqual(cm.exception.code, "reserved_param")
+        self.assertEqual([u for u in fetch.calls if "Action=" in u], [])
+
+    def test_signed_action_matches_authorized_action(self):
+        policy = json.dumps({"Statement": [{
+            "Effect": "Allow", "Action": ["swas-open:ListInstances"], "Resource": "*",
+        }]})
+        ram, fetch = self.access(self.entry("t", policies=[policy]))
+        ram.call("swas-open", "ListInstances", {"InstanceId": "i-1"}, connection="t", readonly_ctx=True)
+        from urllib.parse import parse_qs, urlsplit
+        action = parse_qs(urlsplit(fetch.calls[-1]).query).get("Action", [""])[0]
+        self.assertEqual(action, "ListInstances")
+
     def test_firewall_query_keeps_product_policy_and_uses_requested_region(self):
         policy = json.dumps({"Statement": [{
             "Effect": "Allow", "Action": ["swas-open:ListFirewallRules"], "Resource": "*",

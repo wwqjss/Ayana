@@ -934,6 +934,37 @@ class App:
                 except Exception:
                     pass
 
+    def _clear_stale_remote_fault(self, sid: str, receipt_status: str) -> None:
+        """迟到完成后清除已失效的执行面故障，并登记迟到完成。
+
+        超时分支保留历史记录，但迟到完成后当前故障状态必须同步修正，
+        否则会话会一直显示"执行面故障"。
+        """
+        t = time.time()
+        self.db.execute(
+            "UPDATE duty_sessions SET remote_status='active', remote_last_error='', updated_at=?"
+            " WHERE id=? AND remote_status IN ('error','missing')",
+            (t, sid),
+        )
+        # 迟到完成：为超时/部分完成的调查任务补记迟到标记
+        rows = self.db.query(
+            "SELECT j.incident_id, j.generation FROM investigation_jobs j"
+            " JOIN session_incidents si ON si.incident_id=j.incident_id"
+            " WHERE si.session_id=? AND j.status IN ('timeout','partial','failed')"
+            " AND j.last_error LIKE 'timeout%'",
+            (sid,),
+        )
+        for row in rows:
+            self.db.execute(
+                "UPDATE investigation_jobs SET last_error=?, updated_at=? WHERE incident_id=? AND generation=?",
+                (f"late_completion:{receipt_status}", t, row["incident_id"], row["generation"]),
+            )
+            self.duty.record_event(
+                sid, type="late_completion",
+                title="原生任务迟到完成，执行故障状态已清除",
+                payload={"incident_id": row["incident_id"], "receipt_status": receipt_status},
+            )
+
     async def _reconcile_native_receipts_once(self) -> None:
         """Observe durable turns, including timed-out ones; never submit/replay."""
         from .mimo_serve import normalize_receipt_status
@@ -1003,6 +1034,7 @@ class App:
                     self.duty.set_runtime_state(sid, "idle", receipt_id=binding["receipt_id"], receipt_status=terminal["status"])
                     from .native_turns import NativeTurns
                     NativeTurns(self.db).ack(sid,state="idle" if terminal["status"]=="completed" else "interrupted",message="原生任务已完成。" if terminal["status"]=="completed" else "原生任务已中断，执行记录已保留。")
+                    self._clear_stale_remote_fault(sid, terminal["status"])
                     self.duty.maybe_start_archive_countdown(sid)
             except TimeoutError:
                 # A live Ayana owner is still processing this session.

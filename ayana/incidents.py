@@ -19,6 +19,22 @@ log = logging.getLogger("ayana.incidents")
 
 RECURRENCE_WINDOW = 3600.0
 
+_SEVERITY_RANK = {"critical": 3, "error": 3, "warning": 2, "info": 1, "none": 0}
+
+
+def _episode_severity(ep: Any) -> str:
+    """从 episode labels 提取告警严重性；缺失时保守取 warning。"""
+    try:
+        labels = json.loads(ep["labels_json"] or "{}") if "labels_json" in ep.keys() else {}
+    except Exception:
+        labels = {}
+    sev = str((labels or {}).get("severity") or "").lower()
+    return sev if sev in _SEVERITY_RANK else "warning"
+
+
+def _severity_higher(a: str, b: str) -> str:
+    return a if _SEVERITY_RANK.get(a, 0) >= _SEVERITY_RANK.get(b, 0) else b
+
 
 class IncidentService:
     def __init__(self, db: Database):
@@ -82,9 +98,16 @@ class IncidentService:
                 chosen = r2
         if chosen and chosen["status"] == "open":
             inc_id = chosen["id"]
+            # 合并：严重性取当前代次有效告警中的最高级别
+            new_sev = _severity_higher(_episode_severity(ep), str(chosen.get("severity") or "warning"))
             self.db.execute(
                 "UPDATE alert_episodes SET incident_id=? WHERE id=?", (inc_id, episode_id)
             )
+            if new_sev != (chosen.get("severity") or "warning"):
+                self.db.execute(
+                    "UPDATE incidents SET severity=?, updated_at=? WHERE id=?",
+                    (new_sev, now(), inc_id),
+                )
             self.db.event(
                 "episode_attached", f"{alertname} → incident",
                 incident_id=inc_id,
@@ -103,6 +126,7 @@ class IncidentService:
         if chosen and chosen["status"] in ("resolved", "closed"):
             # 复发 → 新 generation
             inc_id = chosen["id"]
+            new_sev = _severity_higher(_episode_severity(ep), str(chosen.get("severity") or "warning"))
             with self.db.tx() as conn:
                 conn.execute(
                     "UPDATE alert_episodes SET incident_id=? WHERE id=?", (inc_id, episode_id)
@@ -111,9 +135,9 @@ class IncidentService:
                     "UPDATE incidents SET status='open', resolved_at=NULL, updated_at=?,"
                     " stage='pending', generation=generation+1, outcome='',"
                     " resolution_basis='', closed_at=NULL, close_reason='',"
-                    " need_human=0, need_human_reason=''"
+                    " severity=?, need_human=0, need_human_reason=''"
                     " WHERE id=?",
-                    (now(), inc_id),
+                    (now(), new_sev, inc_id),
                 )
                 row = conn.execute(
                     "SELECT generation FROM incidents WHERE id=?", (inc_id,)
@@ -156,12 +180,13 @@ class IncidentService:
             return inc_id
         inc_id = new_id("inc")
         title = f"{asset_id or 'unknown'} / {object_id or alertname}: {alertname}"
+        severity = _episode_severity(ep)
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO incidents(id, title, asset_id, object_id, severity, status, stage,"
                 " need_human, summary, generation, outcome, created_at, updated_at)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (inc_id, title, asset_id, object_id, "warning", "open", "pending",
+                (inc_id, title, asset_id, object_id, severity, "open", "pending",
                  0, "", 1, "", now(), now()),
             )
             conn.execute(
@@ -497,6 +522,7 @@ class IncidentService:
                       asset_id="", object_id=inc_id,
                       detail={"reason": reason or "no_recovery_contract"},
                       incident_id=inc_id, channel="system")
+        self._advance_archive_countdown(inc_id)
 
     def _force_recovered(
         self, inc_id: str, *, episode_id: str = "", evidence: dict | None = None,
@@ -533,7 +559,17 @@ class IncidentService:
             loop_close_recovered(self.db, inc_id, generation=gen,
                                  result="recovered", evidence=evidence)
         self._cancel_pending_proposals(inc_id, "target_recovered")
+        self._advance_archive_countdown(inc_id)
         return {"ok": True, "status": "resolved", "outcome": "recovered", "generation": gen}
+
+    def _advance_archive_countdown(self, inc_id: str) -> None:
+        """终态转换后重算会话归档条件；桥缺失不影响事件主流程。"""
+        if not self.session_bridge:
+            return
+        try:
+            self.session_bridge.close_session(inc_id)
+        except Exception:
+            log.warning("archive countdown advance failed for %s", inc_id, exc_info=True)
 
     def _cancel_pending_proposals(self, inc_id: str, reason: str) -> int:
         """终态撤销尚未派发的操作；已批准也不能在恢复后继续执行。"""

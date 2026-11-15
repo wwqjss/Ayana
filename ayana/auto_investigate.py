@@ -1,4 +1,4 @@
-﻿"""P4.3 无人值守只读调查闭环。
+"""P4.3 无人值守只读调查闭环。
 
 Alertmanager → Incident → SessionBridge → MiMo(只读) → 结论 → Incident 时间线。
 
@@ -24,7 +24,7 @@ from .db import new_id, now
 
 log = __import__("logging").getLogger("ayana.auto_investigate")
 
-VALID_JOB_STATUS = {"queued", "running", "done", "failed", "partial", "timeout", "cancelled"}
+VALID_JOB_STATUS = {"queued", "running", "done", "failed", "partial", "timeout", "cancelled", "exhausted"}
 
 
 @dataclass
@@ -226,6 +226,26 @@ class AutoInvestigator:
                 cooldown_until = float(row.get("updated_at") or 0) + self.config.cooldown_sec
                 if t < cooldown_until:
                     return {"ok": True, "action": "cooldown", "retry_after": cooldown_until}
+                # 预算耗尽：不再重入队，一次性升级人工
+                if int(row.get("rounds") or 0) >= self.config.max_rounds:
+                    self.db.execute(
+                        "UPDATE investigation_jobs SET status='exhausted', last_error='max_rounds_exceeded',"
+                        " lease_expires_at=0, updated_at=? WHERE incident_id=? AND status IN ('failed','timeout')",
+                        (t, incident_id),
+                    )
+                    self.db.execute(
+                        "INSERT INTO events(incident_id, at, type, title, payload_json) VALUES(?,?,?,?,?)",
+                        (incident_id, t, "investigation_exhausted",
+                         "调查预算耗尽，转人工处理",
+                         json.dumps({"rounds": row.get("rounds"), "max_rounds": self.config.max_rounds}, ensure_ascii=False)),
+                    )
+                    inc_row = self.db.query_one("SELECT need_human FROM incidents WHERE id=?", (incident_id,))
+                    if inc_row and not int(inc_row["need_human"] or 0):
+                        self.db.execute(
+                            "UPDATE incidents SET need_human=1, need_human_reason='investigation_exhausted', updated_at=? WHERE id=?",
+                            (t, incident_id),
+                        )
+                    return {"ok": True, "action": "exhausted", "generation": gen}
             # New generations get a fresh budget; retries keep the same budget.
             new_generation = int(row.get("generation") or 1) != gen
             with self.db.tx() as conn:
@@ -616,7 +636,7 @@ class AutoInvestigator:
                 (
                     incident_id,
                     t,
-                    "auto_investigation",
+                    "investigation_exhausted" if "max_rounds" in (reason or "") else "auto_investigation",
                     f"investigation {status}: {(payload.get('root_cause') or reason or '')[:80]}",
                     json.dumps(summary, ensure_ascii=False),
                 ),

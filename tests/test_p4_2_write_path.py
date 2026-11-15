@@ -406,5 +406,88 @@ class TestReadChannelCannotSmuggleWrites(unittest.TestCase):
         self.tools.ctx.ram.call.assert_not_called()
 
 
+class TestCloudWriteResourceIdentity(unittest.TestCase):
+    """云写操作必须带资源标识，unknown 保护按资源拦截后续变更。"""
+
+    def setUp(self):
+        self.tmp, self.db = make_db()
+        from ayana.duty_session import DutySessionManager
+        self.duty = DutySessionManager(self.db)
+        self.sid = self.duty.create(origin="manual")["session_id"]
+        self.duty.set_runtime_state(self.sid, "idle")
+        self.bridge = SessionBridge(self.db, duty=self.duty)
+        self.incident = "_session:" + self.sid
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _ram_tools(self, ram):
+        ctx = OpsContext(
+            transport=MagicMock(), prom=MagicMock(), incidents=MagicMock(),
+            knowledge=MagicMock(), db=self.db, session_bridge=self.bridge, ram=ram,
+        )
+        ctx.authority_session_id = self.sid
+        ctx.mcp_incident_scope = self.incident
+        return OpsTools(ctx)
+
+    def test_ram_exec_records_resource_target(self):
+        fake = MagicMock()
+        fake.call.return_value = {"ok": True, "action": "ecs:RebootInstance", "connection": "main",
+                                   "data": {"RequestId": "req-1"}}
+        tools = self._ram_tools(fake)
+        out = asyncio.run(tools._managed_mutation(
+            "ram.exec",
+            {"product": "ecs", "action": "RebootInstance", "connection": "main",
+             "params": {"InstanceId": "i-1", "RegionId": "cn-hangzhou"}},
+            tools.ram_exec,
+        ))
+        self.assertTrue(out["ok"])
+        row = dict(self.db.query_one("SELECT * FROM session_write_ops"))
+        self.assertEqual(row["status"], "done")
+        self.assertIn("ram:main:ecs:cn-hangzhou:InstanceId=i-1", row["target"])
+        import json
+        op = json.loads(row["operation_json"])
+        self.assertIn("arguments", op)
+        self.assertEqual(op["resource_target"], row["target"])
+
+    def test_unknown_cloud_write_blocks_same_resource(self):
+        # 第一次重启响应丢失 → unknown；同一实例的停止必须被拦下（GPTAstra 复现项）。
+        fake = MagicMock()
+        fake.call.side_effect = ConnectionError("response lost")
+        tools = self._ram_tools(fake)
+        args1 = {"product": "ecs", "action": "RebootInstance", "connection": "main",
+                 "params": {"InstanceId": "i-1", "RegionId": "cn-hangzhou"}}
+        with self.assertRaises(ConnectionError):
+            asyncio.run(tools._managed_mutation("ram.exec", args1, tools.ram_exec))
+        row = dict(self.db.query_one("SELECT * FROM session_write_ops"))
+        self.assertEqual(row["status"], "unknown")
+        self.assertIn("InstanceId=i-1", row["target"])
+
+        fake.call.side_effect = None
+        fake.call.return_value = {"ok": True, "data": {}}
+        args2 = {"product": "ecs", "action": "StopInstance", "connection": "main",
+                 "params": {"InstanceId": "i-1", "RegionId": "cn-hangzhou"}}
+        out = asyncio.run(tools._managed_mutation("ram.exec", args2, tools.ram_exec))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"], "idempotent_block")
+        self.assertTrue(out["detail"].get("unknown") or out["detail"].get("in_flight"))
+
+    def test_pre_dispatch_failure_is_not_unknown(self):
+        # 本地校验失败（连接不存在）确定未派发，不得进入 unknown 保护（GPTAstra 复现项）。
+        from ayana.ram import RamError
+        fake = MagicMock()
+        fake.call.side_effect = RamError("connection_not_found", "连接不存在")
+        tools = self._ram_tools(fake)
+        args = {"product": "ecs", "action": "RebootInstance", "connection": "ghost",
+                "params": {"InstanceId": "i-1"}}
+        with self.assertRaises(Exception) as cm:
+            asyncio.run(tools._managed_mutation("ram.exec", args, tools.ram_exec))
+        self.assertEqual(getattr(cm.exception, "code", ""), "connection_not_found")
+        self.assertTrue(getattr(cm.exception, "dispatch_not_started", False))
+        row = dict(self.db.query_one("SELECT * FROM session_write_ops"))
+        self.assertEqual(row["status"], "released")
+
+
 if __name__ == "__main__":
     unittest.main()

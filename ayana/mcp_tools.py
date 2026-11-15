@@ -457,6 +457,28 @@ _MANAGED_MUTATIONS = frozenset({
     "ram.exec",
 })
 
+_RAM_RESOURCE_ID_KEYS = (
+    "InstanceId", "SecurityGroupId", "DiskId", "SnapshotId", "VolumeId",
+    "LoadBalancerId", "DBInstanceId", "BucketName",
+)
+
+
+def _ram_resource_target(args: dict[str, Any]) -> str:
+    """云写目标资源标识：账户+产品+地域+资源 ID。
+
+    供写台账 unknown 保护按资源拦截——同一资源结果未确认前不得继续变更。
+    """
+    connection = str(args.get("connection") or "").strip()
+    product = str(args.get("product") or "").strip()
+    params = args.get("params") if isinstance(args.get("params"), dict) else {}
+    region = str(params.get("RegionId") or "").strip()
+    parts = [connection, product, region]
+    for key in _RAM_RESOURCE_ID_KEYS:
+        val = params.get(key)
+        if val is not None and str(val).strip():
+            parts.append(f"{key}={val}")
+    return "ram:" + ":".join(p for p in parts if p)
+
 
 class OpsTools:
     """把 HANDOFF §4 工具映射到 Ayana 服务。"""
@@ -612,8 +634,13 @@ class OpsTools:
         operation = {"tool": name}
         if name.startswith("config.prom_target_"):
             operation["arguments"] = args
-        claim = br.claim_write(incident_id, action_key, params=payload, claimed_by="mcp_agent",
-                               authority_session_id=sid, operation=operation)
+        target = ""
+        if name == "ram.exec":
+            target = _ram_resource_target(args)
+            operation["arguments"] = args
+            operation["resource_target"] = target
+        claim = br.claim_write(incident_id, action_key, target=target, params=payload,
+                               claimed_by="mcp_agent", authority_session_id=sid, operation=operation)
         if not claim.get("claimed"):
             return {"ok": False, "error": "idempotent_block", "detail": claim, "action_key": action_key}
         try:
@@ -679,7 +706,15 @@ class OpsTools:
                 connection=connection,
             )
         except RamError as e:
-            raise McpToolError(e.code, e.message, e.detail) from e
+            # 请求发出前的本地校验失败（连接名、能力清单、保留字段等）不是
+            # "结果未知"，不得占用 unknown 保护；标记 dispatch_not_started 以正常收敛。
+            pre_dispatch = e.code in (
+                "connection_required", "connection_not_found", "not_configured",
+                "reserved_param", "not_in_capabilities", "readonly_rejects_write",
+                "unknown_product", "region_required", "bad_region",
+            )
+            raise McpToolError(e.code, e.message, e.detail,
+                               dispatch_not_started=pre_dispatch) from e
 
     async def ram_capabilities(self, args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, **self._ram().capabilities()}

@@ -514,6 +514,12 @@ class DutySessionManager:
         from .agent_authority import reset_controls
         reset_controls(self.db, reason="lease_expired", expired_only=True)
         self.tick_deletions()
+        # 补偿扫描：已满足归档条件但尚未安排倒计时的自动会话
+        for row in self.db.query(
+            "SELECT id FROM duty_sessions WHERE origin='auto' AND status='open' AND archive_due_at=0"
+            " AND deleted_at=0 AND paused_at=0"
+        ):
+            self.maybe_start_archive_countdown(str(row["id"]))
         archived = []
         for row in self.db.query("SELECT id FROM duty_sessions WHERE origin='auto' AND status='open' AND archive_due_at>0 AND archive_due_at<=?",(now(),)):
             sid=row["id"]

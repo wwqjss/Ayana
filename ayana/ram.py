@@ -61,6 +61,14 @@ PRODUCT_VERSIONS: dict[str, str] = {
 # 只读类动作前缀（只读上下文放行判定）
 _READ_PREFIXES = ("List", "Describe", "Get", "Query", "Head")
 
+# 保留字段：动作名、协议与签名参数由客户端生成，params 不得覆盖。
+# 否则会出现"授权检查用 action 参数、实际签名用被覆盖的动作"的审计失真。
+_RESERVED_PARAMS = frozenset({
+    "Action", "Version", "Format", "AccessKeyId", "AccessKeySecret",
+    "SecurityToken", "SignatureMethod", "SignatureVersion", "SignatureNonce",
+    "Timestamp", "Signature",
+})
+
 # 连接测试：地域发现动作（按序尝试）
 REGION_DISCOVERY = {
     "aliyun": (
@@ -253,7 +261,14 @@ class AliyunRpcClient:
         }
         for k, v in (params or {}).items():
             if v is not None:
-                query[str(k)] = v
+                key = str(k)
+                if key in _RESERVED_PARAMS:
+                    raise RamError(
+                        "reserved_param",
+                        f"params 不得包含保留字段 {key}；动作以 action 参数为准，签名与协议字段由客户端生成。",
+                        {"param": key},
+                    )
+                query[key] = v
         region = str(query.get("RegionId") or self.region).strip()
         if region:
             query["RegionId"] = region

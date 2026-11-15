@@ -22,11 +22,12 @@ MAX_INTERVAL_SEC = 86400.0
 FRUITLESS_LIMIT = 3
 BACKOFF_FACTOR = 4.0
 
-# 不算实质进展的事件：纯等待 + 巡检记账
+# 不算实质进展的事件：纯等待 + 巡检记账 + 预算耗尽/拒绝执行
 NOISE_TYPES = (
     "recovery_claim_awaiting_evidence",
     "watchdog_review",
     "watchdog_backoff",
+    "investigation_exhausted",
 )
 
 
