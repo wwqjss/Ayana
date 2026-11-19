@@ -1382,6 +1382,38 @@ class PromConfigService:
         await self._write_file_sd(new_items, actor, action="target_delete", detail={"address": address})
         return {"ok": True}
 
+    async def delete_job(self, *, job_name: str, actor: str = "web") -> dict[str, Any]:
+        """删除 scrape_configs 中的整个 job 块（含其全部 targets）。
+
+        只做整块移除，不编辑块内属性：整块删除的边界由缩进界定，比在
+        relabel 链里做文本手术安全得多。仍走 promtool + reload 事务。
+        """
+        job_name = _validate_job_name(job_name)
+        if job_name == MANAGED_JOB:
+            raise PromConfigError(
+                "job_not_managed",
+                f"{job_name} 由 Ayana 托管，请用目标删除逐条移除，不要整块删除。",
+            )
+        async with self._write_lock:
+            try:
+                raw = await self.fs.read_text(CONFIG_FILE)
+            except PromConfigError as exc:
+                if exc.code == "not_found":
+                    raise PromConfigError(
+                        "prom_config_missing", "未找到 prometheus.yml，本次没有修改配置。"
+                    ) from exc
+                raise
+            new_raw, removed = _remove_job_block(raw, job_name)
+            if not removed:
+                raise PromConfigError("job_not_found", job_name)
+            await self._apply_write_unlocked(
+                actor,
+                "job_delete",
+                writes={CONFIG_FILE: new_raw},
+                detail={"job_name": job_name, "targets": removed},
+            )
+            return {"ok": True, "job_name": job_name, "targets": removed}
+
     async def _load_file_sd(self) -> list[dict[str, Any]]:
         try:
             raw = await self.fs.read_text(MANAGED_FILE_SD)
@@ -2646,6 +2678,65 @@ def _templates_public() -> list[dict[str, Any]]:
         }
         for t in ALERT_TEMPLATES
     ]
+
+
+def _validate_job_name(job_name: str) -> str:
+    job_name = (job_name or "").strip()
+    if not job_name or len(job_name) > 200:
+        raise PromConfigError("bad_job_name", job_name)
+    if any(ch in job_name for ch in " ;|&$`\n\t{}:#[]"):
+        raise PromConfigError("bad_job_name", job_name)
+    return job_name
+
+
+_ADDR_RE = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}|[A-Za-z0-9_][A-Za-z0-9_.-]*:\d{1,5}")
+
+
+def _remove_job_block(raw: str, job_name: str) -> tuple[str, list[str]]:
+    """Remove one `- job_name: X` item from scrape_configs.
+
+    Whole-block removal only: the block is the contiguous run of lines that are
+    blank or indented deeper than the `- ` bullet. Anything at or before the
+    bullet indent terminates the run, so neighbouring jobs and their comments
+    are never touched. Returns (new_raw, addresses seen in the removed block).
+    """
+    lines = raw.splitlines(keepends=True)
+    sc_idx = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*scrape_configs\s*:", ln):
+            sc_idx = i
+            break
+    if sc_idx is None:
+        return raw, []
+    pattern = re.compile(
+        rf"^(\s*)-\s*job_name\s*:\s*[\"']?{re.escape(job_name)}[\"']?\s*(#.*)?$"
+    )
+    start, bullet_indent = None, 0
+    for i in range(sc_idx + 1, len(lines)):
+        m = pattern.match(lines[i].rstrip("\n"))
+        if m:
+            start, bullet_indent = i, len(m.group(1))
+            break
+    if start is None:
+        return raw, []
+    end = start + 1
+    while end < len(lines):
+        ln = lines[end]
+        if ln.strip() and (len(ln) - len(ln.lstrip(" "))) <= bullet_indent:
+            break
+        end += 1
+    # Keep the blank separator line that may precede the next job.
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    # Absorb one leading blank so removing the block does not double the gap.
+    if start > 0 and not lines[start - 1].strip():
+        start -= 1
+    block = "".join(lines[start:end])
+    seen: list[str] = []
+    for addr in _ADDR_RE.findall(block):
+        if addr not in seen:
+            seen.append(addr)
+    return "".join(lines[:start] + lines[end:]), seen
 
 
 def _validate_target_address(address: str) -> str:

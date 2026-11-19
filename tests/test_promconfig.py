@@ -29,6 +29,8 @@ from ayana.promconfig import (
     parse_simple_yaml,
     safe_rel_path,
     build_prom_config_service,
+    _remove_job_block,
+    _validate_job_name,
 )
 
 
@@ -291,6 +293,82 @@ class TestPromConfigService(unittest.TestCase):
         asyncio.run(self.svc.delete_target(address="10.0.0.6:9100", actor="t"))
         raw2 = asyncio.run(self.fs.read_text("file_sd/ayana-nodes.json"))
         self.assertEqual(json.loads(raw2), [])
+
+    def test_delete_job_removes_only_that_block(self):
+        r = asyncio.run(self.svc.delete_job(job_name="node", actor="t"))
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["targets"], ["10.0.0.1:9100"])
+        cfg = asyncio.run(self.fs.read_text("prometheus.yml"))
+        self.assertNotIn("job_name: node", cfg)
+        self.assertIn("job_name: prometheus", cfg)
+        # 相邻 job、手写注释与其它段落都要原样保留
+        self.assertIn("# 手写配置，必须保留", cfg)
+        self.assertIn("rules/host.yml", cfg)
+        self.assertIn("localhost:9090", cfg)
+
+    def test_delete_job_unknown_is_not_found(self):
+        with self.assertRaises(PromConfigError) as ctx:
+            asyncio.run(self.svc.delete_job(job_name="nope", actor="t"))
+        self.assertEqual(ctx.exception.code, "job_not_found")
+        # 失败不得改动配置
+        self.assertIn("job_name: node", asyncio.run(self.fs.read_text("prometheus.yml")))
+
+    def test_delete_job_rejects_managed_and_bad_names(self):
+        # ayana-nodes 由目标增删托管，整块删除会孤儿化 file_sd
+        asyncio.run(self.svc.add_target(address="10.0.0.5:9100", actor="t"))
+        with self.assertRaises(PromConfigError) as ctx:
+            asyncio.run(self.svc.delete_job(job_name="ayana-nodes", actor="t"))
+        self.assertEqual(ctx.exception.code, "job_not_managed")
+        for bad in ("", "a b", "a:b", "a#b", "node\n  - job_name: x"):
+            with self.assertRaises(PromConfigError):
+                asyncio.run(self.svc.delete_job(job_name=bad, actor="t"))
+
+    def test_remove_job_block_keeps_relabel_of_other_jobs(self):
+        raw = (
+            "scrape_configs:\n"
+            "  - job_name: a\n"
+            "    relabel_configs:\n"
+            "      - target_label: __address__\n"
+            "        replacement: 10.0.0.9:9115\n"
+            "\n"
+            "  - job_name: b\n"
+            "    static_configs:\n"
+            "      - targets: ['10.0.0.9:9116']\n"
+            "\n"
+            "  - job_name: c\n"
+            "    static_configs:\n"
+            "      - targets: ['10.0.0.7:9100']\n"
+        )
+        new, targets = _remove_job_block(raw, "b")
+        self.assertEqual(targets, ["10.0.0.9:9116"])
+        self.assertNotIn("job_name: b", new)
+        # 别的 job 里出现的同一地址属于 relabel replacement，必须留下
+        self.assertIn("replacement: 10.0.0.9:9115", new)
+        self.assertIn("job_name: a", new)
+        self.assertIn("job_name: c", new)
+        self.assertIn("10.0.0.7:9100", new)
+
+    def test_remove_job_block_spares_neighbours(self):
+        raw = (
+            "scrape_configs:\n"
+            "  - job_name: a\n"
+            "    x: 1\n"
+            "\n"
+            "  # 这段注释属于 c\n"
+            "  - job_name: c\n"
+            "    x: 2\n"
+        )
+        new, _ = _remove_job_block(raw, "a")
+        self.assertIn("# 这段注释属于 c", new)
+        self.assertIn("job_name: c", new)
+        self.assertNotIn("job_name: a", new)
+        self.assertEqual(_remove_job_block(new, "missing"), (new, []))
+
+    def test_validate_job_name(self):
+        self.assertEqual(_validate_job_name(" hysteria-metrics "), "hysteria-metrics")
+        for bad in ("", "a b", "a:b", "a#b", "a\nb", "x" * 301):
+            with self.assertRaises(PromConfigError):
+                _validate_job_name(bad)
 
     def test_bad_target_rejected(self):
         with self.assertRaises(PromConfigError):

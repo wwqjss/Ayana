@@ -4218,7 +4218,7 @@ function renderMonitorBusiness(res, assetId) {
       el("td", {}, [badge(native ? "Ayana 原生" : "Prometheus", "dim")]),
       el("td", {}, [badge(native && businessCheckState(item) === "no_data" && !item.last_at && item.enabled ? "等待首次检查" : status.label, status.cls)]),
       el("td", {}, [recent]),
-      el("td", {}, native ? [nativeCheckActions(item)] : [el("span", { class: "muted small", text: "规则可在高级入口配置" })]),
+      el("td", {}, native ? [nativeCheckActions(item)] : [promCheckActions(item)]),
     ]));
   });
   box.appendChild(el("div", { class: "monitor-business-table" }, [table]));
@@ -5498,6 +5498,44 @@ function nativeCheckActions(check) {
       ]),
     }),
   ]);
+}
+
+// Prometheus 来源的检查是采集结果的投影，没有独立配置记录。删除按钮的作用是
+// 移除产生它的采集任务，所以必须拿到 series 的 job 标签才能定位。
+function promCheckActions(item) {
+  const labels = item.labels || {};
+  const job = String(labels.job || "").trim();
+  const instance = String(labels.instance || "").trim();
+  if (item.required) {
+    return el("span", { class: "muted small", text: "规则可在高级入口配置" });
+  }
+  if (!job) {
+    return el("span", { class: "muted small", text: "无法定位来源配置" });
+  }
+  const failed = (res) => showModal("操作未完成", [
+    el("p", { text: humanFormError(res, "未能删除该采集任务，请检查 Prometheus 配置后重试。") }),
+  ]);
+  return el("button", {
+    type: "button", class: "btn ghost small", text: "删除",
+    onclick: () => showModal("删除采集任务", [
+      el("p", { text: `确认删除采集任务「${job}」？` }),
+      el("p", {
+        class: "muted small",
+        text: `该任务的采集目标${instance ? `（${instance}）` : ""}与相关业务检查会一起消失，Prometheus 配置会按事务校验并重载，失败自动还原。`,
+      }),
+      el("button", {
+        type: "button", class: "btn danger", text: "确认删除",
+        onclick: async () => {
+          const res = await api("/api/promconfig/jobs/delete", {
+            method: "POST", body: JSON.stringify({ job_name: job }),
+          });
+          if (!res.ok) return failed(res);
+          $("modal").classList.add("hidden");
+          return refreshResourceAfterCheck(item.asset_id);
+        },
+      }),
+    ]),
+  });
 }
 
 let checksRenderVersion = 0;

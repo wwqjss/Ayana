@@ -396,6 +396,7 @@ class WebApp:
         app.router.add_post("/api/promconfig/targets", self.api_promconfig_target_add)
         app.router.add_post("/api/promconfig/targets/update", self.api_promconfig_target_update)
         app.router.add_post("/api/promconfig/targets/delete", self.api_promconfig_target_delete)
+        app.router.add_post("/api/promconfig/jobs/delete", self.api_promconfig_job_delete)
         app.router.add_get("/api/promconfig/rules", self.api_promconfig_rules)
         app.router.add_get("/api/promconfig/rules/templates", self.api_promconfig_rule_templates)
         app.router.add_post("/api/promconfig/rules/template", self.api_promconfig_rule_apply_template)
@@ -5324,6 +5325,17 @@ class WebApp:
         try:
             data = await self._promconfig().delete_target(
                 address=body.get("address") or "", actor=sess["username"]
+            )
+            return _json(data)
+        except Exception as e:
+            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
+
+    async def api_promconfig_job_delete(self, request: web.Request) -> web.Response:
+        sess = self._check_prom_write(request)
+        body = await request.json()
+        try:
+            data = await self._promconfig().delete_job(
+                job_name=body.get("job_name") or "", actor=sess["username"]
             )
             return _json(data)
         except Exception as e:
