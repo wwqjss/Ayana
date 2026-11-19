@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 
 
 class MigrationError(RuntimeError):
@@ -1378,6 +1378,24 @@ def _migrate_v33_write_result_observation(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE session_write_ops ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
 
 
+def _migrate_v34_workspace_records(conn: sqlite3.Connection) -> None:
+    """Separate removed chats from cleanup, and persist panels and task reports."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(duty_sessions)")}
+    if "delete_stop_attempt_at" not in columns:
+        conn.execute("ALTER TABLE duty_sessions ADD COLUMN delete_stop_attempt_at REAL NOT NULL DEFAULT 0")
+    if "delete_stop_error" not in columns:
+        conn.execute("ALTER TABLE duty_sessions ADD COLUMN delete_stop_error TEXT NOT NULL DEFAULT ''")
+    conn.execute("DROP INDEX IF EXISTS idx_one_open_auto_session")
+    conn.execute("CREATE UNIQUE INDEX idx_one_open_auto_session ON duty_sessions(origin) WHERE origin='auto' AND status='open' AND deleted_at=0 AND delete_requested_at=0")
+    conn.execute("CREATE TABLE IF NOT EXISTS dashboard_panels (id TEXT PRIMARY KEY, scope TEXT NOT NULL, config_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, deleted_at REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL, updated_by TEXT NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dashboard_scope ON dashboard_panels(scope,deleted_at)")
+    conn.execute("CREATE TABLE IF NOT EXISTS task_reports (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES duty_sessions(id), task_key TEXT NOT NULL, incident_id TEXT NOT NULL DEFAULT '', generation INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL, created_at REAL NOT NULL, UNIQUE(session_id,task_key))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_reports_incident ON task_reports(incident_id,generation,created_at)")
+    conn.execute("CREATE TABLE IF NOT EXISTS task_report_contexts (session_id TEXT NOT NULL REFERENCES duty_sessions(id), task_key TEXT NOT NULL, context_json TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(session_id,task_key))")
+    from .dashboards import seed_defaults
+    seed_defaults(conn)
+
+
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_v1_baseline,
     2: _migrate_v2_p0_p1_columns,
@@ -1412,6 +1430,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     31: _migrate_v31_ssh_account_groups,
     32: _migrate_v32_session_ssh_account_group,
     33: _migrate_v33_write_result_observation,
+    34: _migrate_v34_workspace_records,
 }
 
 _MIGRATION_NAMES = {
@@ -1445,6 +1464,7 @@ _MIGRATION_NAMES = {
     28: "ops_loop_preflight_budget",
     32: "session_ssh_account_group",
     33: "write_result_observation",
+    34: "workspace_records",
 }
 
 

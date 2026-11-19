@@ -59,44 +59,10 @@ class InvestConfig:
         )
 
 
-CONCLUSION_PROMPT = """你是值班运维 Agent（MiMoCode）。Ayana 只负责监控、Incident、SSH 凭据与审计；你是唯一 AI 大脑。
-
-对本 Incident 在同一会话内自行完成：调查 → 修复 → 验证，并决定是否重试、继续或结束。
-不要把修复拆给第二套 AI；不要等待 Ayana 再替你做执行决策。
-
-## 软约束（必须遵守）
-1. 无进展 3 轮停止：连续 3 轮未产生新证据或改善 → 停止并输出 partial/failed。
-2. 同方案失败 2 次停止：同一修复意图不得重复尝试超过 2 次。
-3. 证据不足转人工：根因不明或探测无样本 → root_cause=unknown，next_steps 标明需人工。
-
-可用工具（实际工具名使用下划线）：
-- ayana_knowledge_query / ayana_knowledge_get / ayana_knowledge_upsert
-- ayana_metrics_query
-- ayana_incident_list / ayana_incident_get / ayana_incident_note / ayana_incident_close
-- ayana_asset_list
-- ayana_host_exec（channel=read 标注调查用途，channel=write 标注变更用途；都使用当前会话账号组，未指定时继承全局默认；权限=目标机 SSH 账户）
-
-执行要求：
-- 先用只读工具收集证据，再决定是否修复。
-- 修复命令用 host.exec channel=write；结果不明（unknown）时自行检查目标状态再决定是否重试，不得假设成功。
-- 修复后必须用指标/探针验证是否真实恢复（SSH 成功 ≠ 恢复）。
-- 已验证恢复后写知识（区分已验证/推测），并用 incident_note 提交最终报告。
-
-最后必须输出一个 JSON 对象（可包在 ```json 代码块），**放在回答的最末尾**，字段：
-{
-  "status": "completed|partial|failed|timeout",
-  "symptoms": "故障现象",
-  "facts": [{"claim": "已确认事实", "evidence": "工具返回的证据来源"}],
-  "hypotheses": [{"claim": "可能原因", "confidence": "high|medium|low"}],
-  "unconfirmed": ["未确认事项"],
-  "next_steps": ["建议的下一步"],
-  "root_cause": "unknown 或简述（无证据必须 unknown）",
-  "actions_taken": [{"command": "...", "channel": "write", "result": "success|failure|unknown"}],
-  "verified_recovered": false
-}
-
-要求：事实/推测/建议严格分开；无证据不得写 root_cause 已确认；verified_recovered 必须以监控证据为准。
-"""
+CONCLUSION_PROMPT = """你是 Ayana 值班运维 Agent。在当前会话调查、修复并验证当前工单。
+先收集证据；写结果未知时核对台账，不盲目重试。命令成功不等于服务恢复。
+工具按观测、执行、监控面板、事件报告、知识规则、云资源分类；用 ayana_tools_search 获取需要的参数，再直接调用或用 ayana_tools_call 执行。
+规则通过 ayana_ops_constraints 按类别读取。结束前调用 ayana_task_report 提交结论、证据引用及未完成项，再用简短中文告知用户。报告不替代恢复验证。"""
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:
@@ -479,6 +445,8 @@ class AutoInvestigator:
                 "next_steps": [],
                 "root_cause": "unknown",
             }
+        report_started = now()
+        report_incident = self.db.query_one("SELECT generation FROM incidents WHERE id=?",(incident_id,))
         prompt = self._build_invest_prompt(incident_id, round_no=round_no)
         attached = await asyncio.to_thread(
             self.bridge.attach_remote, incident_id,
@@ -502,6 +470,12 @@ class AutoInvestigator:
                 self.bridge.prompt_remote, incident_id, prompt, timeout=self.config.timeout_sec
             )
             text = (sent.get("text") or "") if sent.get("ok") else (sent.get("message") or sent.get("error") or "")
+        from .task_reports import TaskReports
+        mapping = self.bridge.get_mapping(incident_id) or {}
+        report = TaskReports(self.db).latest(mapping.get("session_id", ""),incident_id,int(report_incident["generation"] or 1),since=report_started) if report_incident else None
+        if report:
+            return {**report,"round":round_no,"remote_session_id":attached.get("remote_session_id","")}
+        # Compatibility for sessions started with the old conclusion contract.
         parsed = _extract_json(text) or {}
         # Tool result objects and malformed conclusion fields are not success.
         if parsed.get("status") not in ("completed", "partial", "failed", "timeout"):
@@ -527,7 +501,7 @@ class AutoInvestigator:
                 "symptoms": _safe_excerpt(tail or text, 400),
                 "facts": [],
                 "hypotheses": [],
-                "unconfirmed": ["MiMo 输出未含有效结构化结论 JSON；保留原始摘要"],
+                "unconfirmed": ["本轮未提交任务报告；会话摘要已保留"],
                 "next_steps": ["人工查看会话记录"],
                 "root_cause": "unknown",
                 "raw_excerpt": _safe_excerpt(text, 4000),
@@ -540,6 +514,10 @@ class AutoInvestigator:
             parsed["root_cause"] = "unknown"
         parsed["round"] = round_no
         parsed["remote_session_id"] = attached.get("remote_session_id") or ""
+        # Legacy prose/JSON is retained only as narrative, never execution proof.
+        parsed.pop("actions_taken", None)
+        parsed["verified_recovered"] = TaskReports(self.db).confirmed_recovery(
+            mapping.get("session_id", ""), incident_id, int(report_incident["generation"] or 1)) if report_incident else False
         return parsed
 
     def _build_invest_prompt(self, incident_id: str, *, round_no: int) -> str:
@@ -549,8 +527,7 @@ class AutoInvestigator:
         prompts = PromptSettings(self.db)
         lines = [
             prompts.current("investigation")["text"],
-            "\n## 当前生效的运维软约束",
-            prompts.current("constraints")["text"],
+            "规则请通过 ayana_ops_constraints 按需读取；知识通过 knowledge.query 检索。",
             f"\n## Incident {incident_id} (round {round_no})",
             f"title: {inc.get('title')}",
             f"asset: {inc.get('asset_id')}  object: {inc.get('object_id')}",
@@ -563,7 +540,7 @@ class AutoInvestigator:
                 ctx = self.knowledge.investigation_context(
                     inc.get("asset_id") or "", inc.get("object_id") or ""
                 )
-                text = (ctx.get("context_text") or "").strip()
+                text = (ctx.get("context_text") or "").strip()[:600]
                 lines += ["", "## Knowledge（仅 active 事实）", text or "（无）"]
             except Exception:
                 lines += ["", "## Knowledge", "（检索失败）"]

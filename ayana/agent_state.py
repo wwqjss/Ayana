@@ -14,7 +14,7 @@ from .db import Database
 # key / 显示名 / 取值类
 AGENT_STATES: dict[str, tuple[str, str]] = {
     "disabled": ("已停用", "dim"),
-    "faulted": ("异常", "bad"),
+    "faulted": ("任务异常", "bad"),
     "awaiting_approval": ("等待审批", "warn"),
     "blocked": ("受阻", "block"),
     "running": ("执行中", "info"),
@@ -51,9 +51,9 @@ def _classify(db: Database, now_ts: float | None) -> tuple[str, str]:
     faulted = _count(
         db,
         "SELECT COUNT(*) AS n FROM duty_sessions s"
-        " WHERE s.deleted_at=0 AND s.status='open'"
+        " WHERE s.deleted_at=0 AND s.delete_requested_at=0 AND s.paused_at=0 AND s.status='open'"
         " AND s.remote_status IN ('error','missing')"
-        " AND (s.updated_at>=? OR EXISTS ("
+        " AND (s.last_activity_at>=? OR EXISTS ("
         "   SELECT 1 FROM session_incidents si JOIN incidents i ON i.id=si.incident_id"
         "   WHERE si.session_id=s.id AND i.status='open'))",
         (t - FAULT_FRESH_SEC,),
@@ -80,12 +80,16 @@ def _classify(db: Database, now_ts: float | None) -> tuple[str, str]:
     unknown_writes = _count(
         db, "SELECT COUNT(*) AS n FROM session_write_ops WHERE status='unknown'",
     )
-    if need_human or unknown_writes:
+    from .workspace_status import native_unknown_sessions
+    unknown_tasks = len(native_unknown_sessions(db))
+    if need_human or unknown_writes or unknown_tasks:
         parts = []
         if need_human:
             parts.append(f"{need_human} 个工单需人工处理")
         if unknown_writes:
             parts.append(f"{unknown_writes} 项执行结果待核销")
+        if unknown_tasks:
+            parts.append(f"{unknown_tasks} 个任务状态待确认")
         return "blocked", "，".join(parts)
 
     # 执行中：调查任务在途 / 提交恢复在途 / 运行时排队执行

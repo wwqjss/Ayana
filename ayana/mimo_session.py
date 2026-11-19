@@ -50,6 +50,7 @@ READONLY_AGENT = "ayana-readonly"
 DECISION_AGENT = "ayana-decision"
 MANAGED_AGENT = "ayana"
 READONLY_TOOLS = (
+    "ayana_tools_search", "ayana_tools_call",
     "ayana_knowledge_query", "ayana_knowledge_get", "ayana_metrics_query",
     "ayana_incident_list", "ayana_incident_get", "ayana_asset_list", "ayana_host_exec",
 )

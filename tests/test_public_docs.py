@@ -14,7 +14,7 @@ from ayana import VERSION
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DOCS = {
     "docs/README.md", "docs/INSTALL.md", "docs/CONFIGURATION.md",
-    "docs/OPERATIONS.md", "docs/mcp-operations.md", "docs/TESTING.md",
+    "docs/OPERATIONS.md", "docs/mcp-operations.md", "docs/TESTING.md", "docs/WORKSPACE.md",
 }
 RETIRED_PUBLIC_TOOLS = {
     "deploy/INSTALL.md", "deploy/MIGRATION-0.3.0.md",

@@ -61,7 +61,7 @@ class TestMcpLauncher(unittest.TestCase):
             self.assertEqual(len(responses), len(requests), proc.stdout)
             self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "ayana-mcp")
             names = {spec["name"] for spec in responses[1]["result"]["tools"]}
-            self.assertTrue({"knowledge.query", "asset.list", "host.exec"} <= names)
+            self.assertTrue({"tools.search", "tools.call", "host.exec", "task.report"} <= names)
             for reply in responses[2:]:
                 self.assertTrue(reply["result"]["isError"])
                 payload = json.loads(reply["result"]["content"][0]["text"])

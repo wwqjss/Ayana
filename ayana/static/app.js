@@ -133,6 +133,7 @@ function el(tag, attrs = {}, children = []) {
     if (k === "class") n.className = v;
     else if (k === "text") n.textContent = v;
     else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2), v);
+    else if (["disabled", "checked", "selected", "multiple", "required", "hidden"].includes(k)) { if (v) n.setAttribute(k, ""); }
     else if (v !== undefined && v !== null) n.setAttribute(k, v);
   });
   (children || []).forEach((c) => n.appendChild(typeof c === "string" ? document.createTextNode(c) : c));
@@ -741,7 +742,8 @@ function currentTabFromHash() {
   const h = (location.hash || "").replace(/^#/, "");
   const assetM = h.match(/^assets\/(.+)$/);
   if (assetM) return { tab: "overview", focus: assetM[1], assetView: true };
-  const m = h.match(/^(overview|incidents|monitor|agent|checks|promconfig|messages|connections|notify|knowledge|permissions|audit|settings)(?:\/(.+))?$/);
+  const m = h.match(/^(overview|incidents|external|monitor|agent|checks|promconfig|messages|connections|notify|knowledge|permissions|audit|settings)(?:\/(.+))?$/);
+  if (m && m[1] === "incidents" && m[2] === "ext") return {tab:"external", focus:"", assetView:false};
   if (m && m[1] === "permissions") return { tab: "agent", focus: "settings", assetView: false };
   if (m && m[1] === "notify" && m[2] === "nodewatch") return { tab: "connections", focus: "nodewatch", assetView: false };
   return m ? { tab: m[1], focus: m[2] || "", assetView: false } : { tab: "overview", focus: "", assetView: false };
@@ -758,6 +760,7 @@ function setTabHash(tab, focus, assetView) {
 }
 
 function activateTab(tab, focus, assetView) {
+  if (tab === "incidents" && focus === "ext") { tab = "external"; focus = ""; }
   if (tab === "permissions") { tab = "agent"; focus = "settings"; }
   if (tab === "notify" && focus === "nodewatch") { tab = "connections"; focus = "nodewatch"; }
   if (tab === "notify" && focus === "channels") {
@@ -775,7 +778,7 @@ function activateTab(tab, focus, assetView) {
     tab = "monitor";
     queueMicrotask(() => setMonitorSub("checks"));
   }
-  const valid = ["overview", "incidents", "monitor", "agent", "connections", "notify", "knowledge", "audit", "settings"];
+  const valid = ["overview", "incidents", "external", "monitor", "agent", "connections", "notify", "knowledge", "audit", "settings"];
   if (!valid.includes(tab)) tab = "overview";
   if (tab === "settings" && state.tab !== "settings" && typeof settingsState !== "undefined") {
     settingsState.returnTab = state.tab;
@@ -791,7 +794,7 @@ function activateTab(tab, focus, assetView) {
   const panel = $("tab-" + tab);
   if (panel) panel.classList.remove("hidden");
   const crumbNames = {
-    overview: "系统总览", agent: "Agent 工作台", incidents: "事件", monitor: "资源",
+    overview: "系统总览", agent: "Agent 工作台", incidents: "事件", external: "外部任务", monitor: "资源",
     connections: "连接", notify: "通知", knowledge: "知识库", audit: "审计", settings: "设置",
   };
   const crumb = $("page-crumb");
@@ -853,6 +856,7 @@ function setNotifySub(sub) {
 }
 
 function setIncidentsSub(sub) {
+  if (sub === "ext") { activateTab("external", ""); return; }
   if (!sub) return;
   state.incidentsSub = sub;
   document.querySelectorAll("#incidents-subnav .subtab").forEach((b) => {
@@ -1011,10 +1015,8 @@ function fillSelect(id, opts) {
 async function refreshTab() {
   if (state.tab === "overview") await renderOverview();
   if (state.tab === "assets") await renderAssets();
-  if (state.tab === "incidents") {
-    if (state.incidentsSub === "ext") await renderExtTransactions();
-    else await renderIncidents();
-  }
+  if (state.tab === "incidents") await renderIncidents();
+  if (state.tab === "external") { initExtFormDom(); await renderExtTransactions(); }
   if (state.tab === "monitor") {
     if (state.monitorSub === "prom") await renderPromConfig();
     else if (state.monitorSub === "checks") {
@@ -1196,6 +1198,7 @@ async function renderOverview() {
     else if (humanN) pill = { text: "需人工介入", cls: "bad" };
     else if (openN || badHosts.length || promBad) pill = { text: "存在异常", cls: "warn" };
     else if ((hr.total || 0) === 0) pill = { text: "暂无数据", cls: "dim" };
+    if (res.summary) pill = {text:res.summary.label, cls:res.summary.state};
 
     const head = el("div", { class: "ov-head" }, [
       el("div", {}, [
@@ -1227,35 +1230,42 @@ async function renderOverview() {
       el("div", { class: "ov-tile-value " + cls, text: value }),
     ]);
     const tiles = el("div", { class: "ov-tiles" }, [
-      tile("系统健康", hr.total ? String(hr.label ?? "—") : "—", hr.total ? (hr.color === "bad" ? "bad" : hr.color === "warn" ? "warn" : hr.color === "ok" ? "ok" : "") : "dim"),
+      tile("业务监测", res.monitoring ? res.monitoring.label : (hr.label || "暂无数据"), res.monitoring ? res.monitoring.state : "dim"),
       tile("活跃事件", String(openN), openN ? "warn" : ""),
-      tile("待处理", String(humanN + pendingN), (humanN + pendingN) ? "bad" : ""),
+      el("button", {type:"button", class:"ov-tile ov-tile-button", onclick:openPendingExecutions}, [
+        el("div", {class:"ov-tile-label", text:"待处理执行"}),
+        el("div", {class:"ov-tile-value" + (res.attention_count ? " warn" : ""), text:String(res.attention_count ?? humanN + pendingN)}),
+      ]),
       el("div", { class: "ov-tile" }, [
         el("div", { class: "ov-tile-label", text: "Agent" }),
         el("div", { class: "ov-tile-value " + agentVal.cls, text: agentVal.text }),
+        el("div", {class:"muted small", text:res.agent_service ? res.agent_service.label : "运行服务待确认"}),
+        el("div", {class:"muted small", text:ag && ag.detail || ""}),
       ]),
     ]);
     root.appendChild(tiles);
+    if (res.monitoring) root.appendChild(el("p", {class:"muted small", text:`监测主机 ${res.monitoring.total} 台 · 正常 ${res.monitoring.healthy} · 异常 ${res.monitoring.failed} · 未观测完整 ${res.monitoring.unknown}`}));
 
     /* 需要关注：人工待办 + 异常主机（异常优先） */
     const attention = el("div", { class: "ov-card" });
     const attHead = el("div", { class: "ov-card-head" }, [el("h2", { text: "需要关注" })]);
-    const attN = humanN + badHosts.length;
+    const workItems = res.attention_items || needHuman.map(i => ({title:i.title, incident_id:i.id, reasons:["需要人工处理"]}));
+    const attN = workItems.length + badHosts.length;
     if (attN) attHead.appendChild(el("span", { class: "badge warn", text: attN + " 项" }));
     attention.appendChild(attHead);
     if (!attN) {
       attention.appendChild(el("div", { class: "ov-empty", text: "当前没有待人工处理事项。" }));
     } else {
-      needHuman.forEach((i) => {
+      workItems.forEach((i) => {
         attention.appendChild(el("div", {
-          class: "ov-row", onclick: () => openIncidentDetail(i.id),
+          class: "ov-row", onclick: () => i.session_id ? openSessionExecution(i.session_id) : openIncidentDetail(i.incident_id),
         }, [
           el("div", { class: "ov-row-icon", text: "⚠", style: "color:var(--warn)" }),
           el("div", { class: "ov-row-main" }, [
             el("div", { class: "ov-row-title", text: zh(i.title || "") }),
-            el("div", { class: "ov-row-sub", text: zh(i.stage || "pending") + (i.need_human_reason ? " · " + zh(i.need_human_reason) : "") }),
+            el("div", { class: "ov-row-sub", text:(i.reasons || []).join("；") }),
           ]),
-          badge("需人工", "bad"),
+          badge("待关注", "warn"),
         ]));
       });
       badHosts.forEach((a) => {
@@ -1657,13 +1667,13 @@ function renderLoopSteps(loop, sum) {
     null
   ));
   wrap.appendChild(step(
-    "原生任务",
+    "处理进度",
     task ? task.task_state_label || task.task_state || "状态待确认" : "未关联本代原生会话",
     null
   ));
   const operationNames = {done:"执行完成",failed:"执行失败",unknown:"结果待核对",claimed:"已派发，结果待确认",released:"已释放"};
   wrap.appendChild(step(
-    "本代执行记录",
+    "本次执行",
     operation ? (operation.command || operation.action_key || "主机命令")
       + (operation.account_group ? ` · 账号组 ${operation.account_group}` : "")
       + (operation.account ? ` · ${operation.account}` : "") : "暂无本代执行记录",
@@ -1672,7 +1682,7 @@ function renderLoopSteps(loop, sum) {
   wrap.appendChild(step(
     "恢复证据",
     loop.recovered ? (checks.map(check => check.check_id || check.contract || "监控观察").join("、") || "监控验证通过")
-      + ` · 第 ${loop.generation} 代 · ${fmtTime(loop.recovery.recorded_at)}` : "尚无本代确认恢复的证据",
+      + ` · 第 ${loop.generation} 代 · ${fmtTime(loop.recovery.recorded_at)}` : "尚无本次故障的恢复证据",
     loop.recovered ? {label:"证据已记录",cls:"ok"} : null
   ));
   wrap.appendChild(step(
@@ -1689,45 +1699,57 @@ function renderLoopSteps(loop, sum) {
   return wrap;
 }
 
+const incidentListState = {status:"active", query:"", offset:0, limit:30, version:0};
 async function renderIncidents() {
-  const res = await api("/api/loops");
+  const view = incidentListState, version = ++view.version;
+  const params = new URLSearchParams({status:view.status, query:view.query, offset:String(view.offset), limit:String(view.limit)});
+  const res = await api("/api/loops?" + params);
+  if (version !== view.version) return;
   const root = $("incidents-list");
   root.innerHTML = "";
-  if (!res.ok) return;
-  const list = res.loops || [];
-  if (!list.length) {
-    root.appendChild(emptyState("暂无故障闭环", "接入告警或业务检查后，事件的调查、处置与恢复证据会显示在这里。"));
-    return;
+  const toolbar = el("div", {class:"list-toolbar"});
+  toolbar.appendChild(el("h2", {text:"事件"}));
+  [["active","未解决"],["history","历史"],["all","全部"]].forEach(([value,label]) => toolbar.appendChild(el("button", {
+    type:"button", class:"btn small"+(view.status===value ? " primary" : ""), text:label,
+    onclick:()=>{view.status=value; view.offset=0; renderIncidents();},
+  })));
+  const search = el("input", {type:"search", placeholder:"搜索问题、主机或服务", value:view.query, "aria-label":"搜索事件"});
+  const find = ()=>{view.query=search.value.trim(); view.offset=0; renderIncidents();};
+  search.onkeydown=e=>{if(e.key==="Enter") find();};
+  toolbar.appendChild(search);
+  toolbar.appendChild(el("button", {class:"btn small", text:"搜索", onclick:find}));
+  root.appendChild(toolbar);
+  if (!res.ok) {root.appendChild(el("p", {class:"error", text:"事件暂时无法读取，请重试。"}));return;}
+  const list=res.loops || [];
+  if (!list.length) root.appendChild(emptyState(view.status==="active" ? "当前没有未解决事件" : "没有匹配的事件", "可切换历史记录或调整搜索条件。"));
+  else {
+    const table=el("table", {class:"table incident-table"});
+    table.appendChild(el("thead", {}, [el("tr", {}, ["问题","对象","本次事件结果","处理进度","发生时间 / 持续",""].map(text=>el("th",{text})))]));
+    const body=el("tbody");
+    list.forEach(inc=>{
+      const result=loopOutcome(inc), start=inc.occurrence_started_at || inc.created_at;
+      const end=inc.status==="open" ? Date.now()/1000 : inc.resolved_at;
+      const duration=end && start ? "持续 " + Math.max(0,Math.round((end-start)/60))+" 分钟" : "";
+      const object=(inc.asset_id || "外部任务")+(inc.object_id ? " / "+inc.object_id : "");
+      let title=zh(inc.title || "事件").replace(/TargetDown/g,"服务不可达").replace(/NodeHostDown/g,"主机不可达");
+      const colon=title.indexOf(": "); if(colon>=0) title=title.slice(colon+2);
+      body.appendChild(el("tr",{},[
+        el("td",{},[el("strong",{text:title})]), el("td",{text:object}),
+        el("td",{},[badge(result.recoverLabel,result.recoverCls)]),
+        el("td",{text:inc.status!=="open" ? "已结束" : inc.need_human ? "需要人工" : zh(inc.stage || "pending")}),
+        el("td",{},[el("div",{text:fmtTime(start)}),el("div",{class:"muted small",text:duration})]),
+        el("td",{},[el("button",{class:"btn small",text:"查看详情",onclick:()=>openIncidentDetail(inc.id)})]),
+      ]));
+    });
+    table.appendChild(body); root.appendChild(el("div",{class:"table-scroll"},[table]));
   }
-  list.forEach((inc) => {
-    const loop = loopOutcome(inc);
-    const card = el("div", { class: "card" });
-    const title = (inc.title || "").replace(
-      /TargetDown|PrometheusJobMissing|DiskUsageHigh|MemoryLow/g,
-      (m) => zh(m)
-    );
-    card.appendChild(el("h2", {
-      text: title,
-      style: "font-size:15px;margin-bottom:6px",
-    }));
-    card.appendChild(el("p", {
-      class: "muted small",
-      text: `${inc.id} · ${zh(inc.status)} · ${zh(inc.stage)}`
-        + ((inc.generation || 1) > 1
-          ? ` · 首次 ${fmtTime(inc.created_at)} · 本次复发 ${fmtTime(inc.updated_at)}`
-          : ` · 发现 ${fmtTime(inc.created_at)}`)
-        + (inc.resolved_at ? ` · 解决 ${fmtTime(inc.resolved_at)}` : ""),
-    }));
-    card.appendChild(renderLoopSteps(loop, inc));
-    card.appendChild(el("div", { class: "row-actions", style: "margin-top:12px" }, [
-      el("button", {
-        class: "btn small", text: "闭环详情",
-        onclick: () => openIncidentDetail(inc.id),
-      }),
-    ]));
-    root.appendChild(card);
-  });
-  if (state.focus) openIncidentDetail(state.focus);
+  const total=res.total ?? list.length;
+  root.appendChild(el("div",{class:"list-toolbar"},[
+    el("span",{class:"muted small",text:`共 ${total} 条`}),
+    el("button",{class:"btn small",text:"上一页",disabled:view.offset===0,onclick:()=>{view.offset=Math.max(0,view.offset-view.limit);renderIncidents();}}),
+    el("button",{class:"btn small",text:"下一页",disabled:view.offset+list.length>=total,onclick:()=>{view.offset+=view.limit;renderIncidents();}}),
+  ]));
+  if(state.focus) openIncidentDetail(state.focus);
 }
 
 async function openIncidentDetail(incId) {
@@ -1745,7 +1767,7 @@ async function openIncidentDetail(incId) {
     class: "muted small",
     text: `状态: ${sum.status_zh || ""} · 阶段: ${sum.stage_zh || ""}`
       + ((inc.generation || 1) > 1
-        ? ` · 首次 ${fmtTime(inc.created_at)} · 本次复发 ${fmtTime(inc.updated_at)}`
+        ? ` · 首次 ${fmtTime(inc.created_at)} · 本次复发 ${fmtTime(inc.occurrence_started_at || inc.created_at)}`
         : ` · 发现 ${fmtTime(inc.created_at)}`)
       + (inc.resolved_at ? ` · 解决 ${fmtTime(inc.resolved_at)}` : ""),
   }));
@@ -3721,6 +3743,10 @@ function metricStateBadge(st) {
     ok: ["正常", "ok"],
     warn: ["偏高", "warn"],
     bad: ["异常", "bad"],
+    fail: ["异常", "bad"],
+    stale: ["样本过期", "warn"],
+    unknown: ["状态待确认", "warn"],
+    disabled: ["已停用", "dim"],
     not_enabled: ["未启用", "dim"],
     no_data: ["暂无数据", "dim"],
     partial_no_data: ["部分未观测", "warn"],
@@ -4114,13 +4140,14 @@ function renderMonitorMetrics(body, res, range) {
     class: "banner",
     text: "这是示例资产（未配置真实主机地址），不代表线上故障。请在「连接」页登记实际主机。",
   }));
-  const hasHistory = Object.values(history.metrics || {}).some((metric) => (metric.points || []).length > 0);
-  if (monitorHasCurrentMetrics(res) || hasHistory) {
+  if (Array.isArray(res.panels)) {
+    renderDashboardPanels(body, res.panels, monitorState.host);
+  } else if (monitorHasCurrentMetrics(res) || Object.values(history.metrics || {}).some((metric) => (metric.points || []).length > 0)) {
     const grid = el("div", { class: "metric-grid" });
     buildMetricGroups(history.metrics || {}).forEach((group) => grid.appendChild(metricCard(group.head, group.seriesList)));
     body.appendChild(grid);
   }
-  body.appendChild(el("p", { class: "muted small", text: `时间范围 ${range} · 数据源 Prometheus / Node Exporter` }));
+  body.appendChild(el("p", { class: "muted small", text: `时间范围 ${range} · ` + (Array.isArray(res.panels) ? "各面板按配置读取数据" : "数据源 Prometheus / Node Exporter") }));
 }
 
 function businessCheckState(item) {
@@ -6044,7 +6071,8 @@ function extStatusBadge(s) {
   const map = {
     success: "ok", running: "warn", failure: "bad", timeout: "bad", unknown: "muted",
   };
-  return el("span", { class: "badge " + (map[s] || "muted"), text: s || "unknown" });
+  const labels = {success:"成功", running:"执行中", failure:"失败", timeout:"超时", unknown:"结果未知"};
+  return el("span", { class: "badge " + (map[s] || "muted"), text: labels[s] || "暂无执行" });
 }
 
 async function renderExtTransactions() {
@@ -6062,14 +6090,14 @@ async function renderExtTransactions() {
   }
   extState.txs = res.transactions || [];
   if (!extState.txs.length) {
-    root.appendChild(el("div", { class: "card muted", text: "尚无外部事务。点击「创建事务」接入备份、证书等外部任务。" }));
+    root.appendChild(el("div", { class: "card muted", text: "尚无外部任务。点击「接入任务」接入备份、证书等外部任务。" }));
     return;
   }
   const table = el("table", { class: "table", style: "width:100%;font-size:13px" });
   table.appendChild(el("thead", {}, [el("tr", {}, [
-    el("th", { text: "名称" }), el("th", { text: "event_key" }),
-    el("th", { text: "状态" }), el("th", { text: "最后上报" }),
-    el("th", { text: "最后成功" }), el("th", { text: "告警" }),
+    el("th", { text: "任务" }), el("th", { text: "上报状态" }),
+    el("th", { text: "最近执行" }), el("th", { text: "最后上报" }),
+    el("th", { text: "最后成功" }), el("th", { text: "关联事件" }),
     el("th", { text: "操作" }),
   ])]));
   const tb = el("tbody");
@@ -6082,11 +6110,11 @@ async function renderExtTransactions() {
     if (tx.alert_on_collector) alerts.push("采集");
     const tr = el("tr", {}, [
       el("td", { text: tx.name + (tx.enabled ? "" : "（已禁用）") }),
-      el("td", { text: tx.event_key }),
+      el("td", {}, [badge((tx.reporting || {}).label || "状态待确认", (tx.reporting || {}).state || "dim")]),
       el("td", {}, [extStatusBadge(tx.last_status)]),
       el("td", { text: tx.last_report_at ? fmtTime(tx.last_report_at) : "—" }),
       el("td", { text: tx.last_success_at ? fmtTime(tx.last_success_at) : "—" }),
-      el("td", { text: alerts.join("、") || "—" }),
+      el("td", {}, tx.open_incident_id ? [el("button", {class:"btn small", text:"查看事件", onclick:()=>openIncidentDetail(tx.open_incident_id)})] : [el("span", {text:"无"})]),
       el("td", {}, [el("button", {
         class: "btn small", text: "详情",
         onclick: () => openExtDetail(tx.id),
@@ -6158,7 +6186,7 @@ function showExtForm(tx) {
   if (!card) return;
   card.classList.remove("hidden");
   const title = $("ext-tx-form-title");
-  if (title) title.textContent = tx && tx.id ? "编辑外部事务" : "创建外部事务";
+  if (title) title.textContent = tx && tx.id ? "编辑外部任务" : "接入外部任务";
   extState.editingId = (tx && tx.id) || "";
   extFillForm(tx || {});
   const err = $("ext-tx-form-err");
@@ -6310,7 +6338,8 @@ function extFormHtml() {
 
 function initExtFormDom() {
   const form = $("ext-tx-form");
-  if (!form) return;
+  if (!form || form.dataset.initialized) return;
+  form.dataset.initialized = "1";
   form.innerHTML = extFormHtml();
   on("ext-tx-create-btn", "click", () => showExtForm(null));
   on("ext-tx-refresh", "click", () => renderExtTransactions());

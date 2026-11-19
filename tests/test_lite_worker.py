@@ -128,6 +128,9 @@ class LiteWorkerTests(unittest.IsolatedAsyncioTestCase):
         job = await self.run_job(worker)
         self.assertEqual(job["status"], "done")
         self.assertTrue(json.loads(job["last_conclusion_json"])["verified_recovered"])
+        reports=self.db.query("SELECT payload_json FROM task_reports WHERE session_id=?",(self.sid,))
+        self.assertEqual(len(reports),1)
+        self.assertTrue(json.loads(reports[0][0])["verified_recovered"])
         self.assertEqual(self.db.query_one("SELECT outcome FROM incidents WHERE id=?", (self.iid,))[0], "recovered")
         self.assertEqual([row["status"] for row in self.db.query("SELECT status FROM session_write_ops")], ["done"])
         self.assertEqual(len(self.ssh.calls), 2)
@@ -311,11 +314,11 @@ class LiteWorkerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(notifier, "enqueue_for_event", return_value=False):
             await self.run_job(worker)
         notifier.compensate_missing()
-        rows = self.db.query("SELECT body FROM notification_outbox WHERE body LIKE '轻量值班%'")
+        rows = self.db.query("SELECT body FROM notification_outbox WHERE body LIKE '值班处理结果%'")
         self.assertEqual(len(rows), 1)
         self.assertIn("host", rows[0]["body"])
         notifier.compensate_missing()
-        self.assertEqual(len(self.db.query("SELECT id FROM notification_outbox WHERE body LIKE '轻量值班%'")), 1)
+        self.assertEqual(len(self.db.query("SELECT id FROM notification_outbox WHERE body LIKE '值班处理结果%'")), 1)
 
     async def test_an_old_generation_result_notice_is_not_sent_for_a_recurrence(self):
         from ayana.notify import Notifier

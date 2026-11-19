@@ -10,7 +10,7 @@ from unittest.mock import patch
 from ayana.db import Database
 from ayana.mcp_tools import TOOL_SPECS
 from ayana.mimo_serve import MimoServeManager
-from ayana.ops_constraints import DEFAULT_CONSTRAINTS, MANAGED_EXECUTION_PROMPT, OpsConstraints
+from ayana.ops_constraints import DEFAULT_CONSTRAINTS, MANAGED_EXECUTION_PROMPT, GUIDES, OpsConstraints
 
 
 class LiveExecutionContractTests(unittest.TestCase):
@@ -38,24 +38,24 @@ class LiveExecutionContractTests(unittest.TestCase):
 
     def test_current_contract_covers_continuations_work_scope_and_uncertainty(self):
         prompt = MANAGED_EXECUTION_PROMPT
-        for requirement in ("开始、继续或恢复", "ayana_ops_constraints", "当前工具目录", "历史消息",
-                            "ayana_host_exec", "incident_id", "当前故障代次", "ayana_session_claim",
-                            "unknown", "盲目重试", "命令成功不等于故障恢复", "没有充分证据不得宣称 recovered"):
+        self.assertLess(len(prompt), 500)
+        for requirement in ("开始或恢复", "ayana_ops_constraints", "ayana_tools_search", "ayana_tools_call",
+                            "ayana_task_report", "故障代次", "写结果未知", "不重复执行", "命令成功不代表服务恢复"):
             self.assertIn(requirement, prompt)
+        for requirement in ("incident_id", "session.claim", "unknown", "当前目标"):
+            self.assertIn(requirement, GUIDES["execution"])
 
     def test_default_constraints_describe_soft_budgets_and_current_account_group(self):
         self.assertNotIn("由平台独立限次", DEFAULT_CONSTRAINTS)
         self.assertNotIn("ActionService", DEFAULT_CONSTRAINTS)
-        self.assertIn("由你根据执行证据记录并遵守", DEFAULT_CONSTRAINTS)
-        self.assertIn("当前会话账号组", DEFAULT_CONSTRAINTS)
-        self.assertIn("真实 incident_id", DEFAULT_CONSTRAINTS)
-        self.assertIn("该工单当前代次", DEFAULT_CONSTRAINTS)
+        for requirement in ("实际执行失败两次", "连续三轮", "当前会话 SSH 账号组", "当前故障代次"):
+            self.assertIn(requirement, DEFAULT_CONSTRAINTS)
 
     def test_cloud_firewall_guidance_is_visible_before_host_execution(self):
-        for requirement in ("云资源与防火墙调查", "ayana_asset_list", "ayana_ram_capabilities",
-                            "ayana_ram_query", "用户未指定层级", "主机侧目标", "RegionId",
-                            "ListInstances", "ListFirewallRules", "ECS", "实例未匹配", "覆盖范围"):
-            self.assertIn(requirement, DEFAULT_CONSTRAINTS)
+        for requirement in ("asset.list", "ram.capabilities", "未指定层级", "主机侧", "RegionId",
+                            "ListInstances", "ListFirewallRules", "实例", "缺口"):
+            self.assertIn(requirement, GUIDES["cloud"])
+        self.assertNotIn("ListFirewallRules", DEFAULT_CONSTRAINTS)
         specs = {spec["name"]: spec for spec in TOOL_SPECS}
         for tool in ("host.exec", "ram.capabilities", "ram.query"):
             self.assertIn("防火墙", specs[tool]["description"])
@@ -65,9 +65,9 @@ class LiveExecutionContractTests(unittest.TestCase):
         self.assertIn("ListFirewallRules", specs["ram.query"]["description"])
 
     def test_progress_guidance_requests_public_facts_without_repeated_logs_or_reasoning(self):
-        for requirement in ("简短中文", "关键阶段", "失败原因", "下一步", "内部思考", "验证依据", "无需逐次复述工具日志"):
+        for requirement in ("简短中文", "关键进展", "失败原因", "下一步", "内部推理", "验证依据", "无需复述工具日志"):
             self.assertIn(requirement, MANAGED_EXECUTION_PROMPT)
-        self.assertIn("工具调用错误不等于目标业务故障", DEFAULT_CONSTRAINTS)
+        self.assertIn("工具调用错误不等于业务故障", DEFAULT_CONSTRAINTS)
 
     def test_custom_active_constraints_remain_the_current_version(self):
         with tempfile.TemporaryDirectory() as directory:

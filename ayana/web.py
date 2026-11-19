@@ -272,6 +272,11 @@ class WebApp:
         app.router.add_post("/api/agent/pending-writes/approve", self.api_agent_pending_approve)
         app.router.add_post("/api/agent/pending-writes/reject", self.api_agent_pending_reject)
         app.router.add_get("/api/agent/pending-actions", self.api_agent_pending_actions)
+        app.router.add_get("/api/agent/attention", self.api_agent_attention)
+        app.router.add_get("/api/dashboard/panels", self.api_dashboard_list)
+        app.router.add_post("/api/dashboard/panels", self.api_dashboard_save)
+        app.router.add_delete("/api/dashboard/panels/{pid}", self.api_dashboard_remove)
+        app.router.add_post("/api/dashboard/preview", self.api_dashboard_preview)
         app.router.add_get("/api/executions", self.api_executions)
         app.router.add_get("/api/overview", self.api_overview)
         app.router.add_get("/api/assets", self.api_assets)
@@ -1785,8 +1790,10 @@ class WebApp:
         session = duty.get(sid) if duty else None
         if not session or session.get("deleted_at") or not self._agent_session_visible(user, session):
             raise web.HTTPNotFound(text=json.dumps({"ok": False, "error": "session_unavailable"}), content_type="application/json")
-        if control and (not user.get("is_admin") or session.get("delete_requested_at")):
+        if control and not user.get("is_admin"):
             raise web.HTTPForbidden(text=json.dumps({"ok": False, "error": "permission_denied"}), content_type="application/json")
+        if control and session.get("delete_requested_at"):
+            raise web.HTTPConflict(text=json.dumps({"ok": False, "error": "session_removing", "message": "会话已移除，停止与结果核对仍可在待处理执行中查看。"}), content_type="application/json")
         return session
 
     async def _agent_remote_ready(self, sid: str) -> dict:
@@ -1934,7 +1941,9 @@ class WebApp:
     async def api_agent_session_delete(self, request: web.Request) -> web.Response:
         user=self._require_admin(request);self._check_csrf(request,user)
         sid=request.match_info.get("sid") or ""
-        session=self._agent_session_require(user,sid)
+        session=self._duty().get(sid)
+        if not session or not self._agent_session_visible(user,session):
+            return _json({"ok":False,"error":"session_unavailable"},404)
         try:body=await request.json() if request.can_read_body else {}
         except (ValueError,TypeError):body=None
         if not isinstance(body,dict) or any(key!="stop" for key in body) or type(body.get("stop",False)) is not bool:
@@ -1947,11 +1956,10 @@ class WebApp:
             except Exception:
                 log.warning("viewport release on delete failed sid=%s",sid)
         if getattr(self, "agent_mode", "mimo") == "mimo" and result.get("pending") and session.get("remote_session_id") and getattr(self,"mimo_serve",None):
-            try:
-                await self.mimo_serve.client().abort(session["remote_session_id"])
-                result["stop_requested"]=True
-            except Exception:
-                result.update(stop_requested=False,message="删除请求已保存，停止尚未确认；会话将在结果核对后移除。")
+            # Cancellation is durable background work. An unavailable runtime
+            # must never delay removing the chat from the user's list.
+            self.db.execute("UPDATE duty_sessions SET delete_stop_attempt_at=0 WHERE id=?",(sid,))
+            result["stop_queued"] = True
         return _json(result,202 if result.get("pending") else 200)
 
     async def api_agent_session_copy_text(self, request: web.Request) -> web.Response:
@@ -2143,6 +2151,9 @@ class WebApp:
             "native_activity": native_activity,
             "pending_writes": pending_writes,
             "pending_write_results": pending_write_results,
+            "reports": [{**json.loads(row["payload_json"]), "report_id": row["id"], "created_at": row["created_at"]}
+                        for row in self.db.query("SELECT * FROM task_reports WHERE session_id=? ORDER BY created_at DESC LIMIT 10", (sid,))],
+            "can_adjudicate": bool(sess.get("is_admin")),
             "pending_actions": pending_actions,
             "can_prepare": bool(sess.get("is_admin") and getattr(self, "agent_mode", "mimo") == "mimo"),
             "can_control": bool(getattr(self, "agent_mode", "mimo") == "mimo" and sess.get("is_admin") and s.get("status") == "open" and not s.get("delete_requested_at")),
@@ -2221,7 +2232,7 @@ class WebApp:
         sid = request.match_info.get("sid") or ""
         if not duty:
             return _json({"ok": False, "error": "unavailable"}, 503)
-        s = self._agent_session_require(sess, sid, control=True)
+        s = self._agent_session_require(sess, sid)
         serve = getattr(self, "mimo_serve", None)
         remote_id = (s.get("remote_session_id") or "").strip()
         if not serve or not remote_id:
@@ -2445,6 +2456,66 @@ class WebApp:
 
     # ---- business api ----
 
+    def _dashboards(self):
+        from .dashboards import Dashboards
+        return Dashboards(self.db,self.prom)
+
+    def _panel_scope_visible(self,user,panel):
+        scope=panel.get("scope","global")
+        return scope=="global" or isinstance(scope,str) and scope.startswith("asset:") and scope[6:] in self._visible_asset_ids(user)
+
+    async def api_dashboard_list(self,request):
+        user=self._require_auth(request)
+        from .dashboards import METRICS
+        aid=request.rel_url.query.get("asset_id","")
+        if aid and aid not in self._visible_asset_ids(user): return _json({"ok":False,"error":"asset_not_found"},404)
+        return _json({"ok":True,"panels":[p for p in self._dashboards().list(aid) if self._panel_scope_visible(user,p)],"metrics":METRICS})
+
+    async def api_dashboard_save(self,request):
+        user=self._require_admin(request);self._check_csrf(request,user)
+        from .dashboards import PanelError
+        try:
+            body=await request.json()
+            if not isinstance(body,dict) or not self._panel_scope_visible(user,body): raise PanelError("面板范围不可用")
+            return _json(self._dashboards().upsert(body,actor=user["username"]))
+        except (ValueError,TypeError) as error:
+            return _json({"ok":False,"error":"invalid_panel","message":str(error)},400)
+
+    async def api_dashboard_remove(self,request):
+        user=self._require_admin(request);self._check_csrf(request,user)
+        try:
+            body=await request.json()
+            if not isinstance(body,dict): raise ValueError("请求格式不正确")
+            return _json(self._dashboards().remove(request.match_info["pid"],revision=body.get("revision"),actor=user["username"]))
+        except (ValueError,TypeError) as error:
+            return _json({"ok":False,"error":"invalid_panel","message":str(error)},400)
+
+    async def api_dashboard_preview(self,request):
+        user=self._require_auth(request);self._check_csrf(request,user)
+        from .dashboards import PanelError
+        try:
+            body=await request.json()
+            if not isinstance(body,dict): raise PanelError("请求格式不正确")
+            aid=body.get("asset_id","")
+            if aid not in self._visible_asset_ids(user): raise PanelError("主机不可用")
+            panel=self._dashboards().validate(body.get("panel"))
+            history={}
+            if panel["source"]=="metric":
+                row=self.db.query_one("SELECT prom_asset FROM assets WHERE id=?",(aid,))
+                history=await self._monitor().host_history(row["prom_asset"] or aid,body.get("range","1h"))
+            return _json(await self._dashboards().evaluate(panel,asset_id=aid,history=history,range_key=body.get("range","1h")))
+        except (ValueError,TypeError) as error:
+            return _json({"ok":False,"error":"invalid_panel","message":str(error)},400)
+
+    def _attention_items(self, user):
+        from .workspace_status import attention_items
+        return attention_items(self.db, session_visible=lambda session: self._agent_session_visible(user, session),
+                               asset_ids=self._visible_asset_ids(user))
+
+    async def api_agent_attention(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        return _json({"ok": True, "items": self._attention_items(user)})
+
     async def api_overview(self, request: web.Request) -> web.Response:
         sess = self._require_auth(request)
         from .business import host_health_view, native_check_items
@@ -2453,11 +2524,11 @@ class WebApp:
         now_ts = time.time()
         visible = self._visible_asset_ids(sess)
         cache = getattr(self, "_overview_cache", None)
-        if cache and cache.get("visible") == visible and (now_ts - cache["at"]) < 5.0:
+        if cache and cache.get("user") == sess.get("username") and cache.get("visible") == visible and (now_ts - cache["at"]) < 5.0:
             return _json(cache["data"])
 
         assets_raw = [row for row in self.db.query("SELECT * FROM assets ORDER BY id") if row["id"] in visible]
-        open_inc = [incident for incident in self.incidents.list_incidents(status="open", limit=50) if incident.get("asset_id") in visible]
+        open_inc = [incident for incident in self.incidents.list_incidents(status="open", limit=1000) if not incident.get("asset_id") or incident.get("asset_id") in visible]
         open_by_asset = {}
         for i in open_inc:
             aid = i.get("asset_id") or ""
@@ -2497,8 +2568,9 @@ class WebApp:
             assets.append(d)
         need = [i for i in open_inc if i.get("need_human")]
         actions: list = []
-        pending_actions = []
-        unknown_actions = []
+        attention = self._attention_items(sess)
+        pending_actions = [item for item in attention if item["kind"] == "cleanup"]
+        unknown_actions = [item for item in attention if item["kind"] == "execution"]
         sources = {}
         try:
             targets = await self.prom.targets()
@@ -2541,6 +2613,32 @@ class WebApp:
             autonomy_enabled=bool(auto_inv and getattr(auto_inv, "config", None)
                                   and getattr(auto_inv.config, "enabled", False)),
         )
+        from .workspace_status import monitoring_summary
+        monitoring = monitoring_summary(assets)
+        service = {"state": "unknown", "label": "可用性待确认", "checked_at": now_ts}
+        if getattr(self, "agent_mode", "mimo") == "lite":
+            heartbeat = self.db.query_one("SELECT value FROM agent_settings WHERE key='lite_worker_heartbeat'")
+            try:
+                pulse = json.loads(heartbeat["value"]) if heartbeat else {}
+                if isinstance(pulse,dict) and now_ts-float(pulse.get("at") or 0)<90:
+                    service.update(state="unknown" if pulse.get("status")=="waiting_configuration" else "ok",
+                                   label="模型尚未配置" if pulse.get("status")=="waiting_configuration" else "后台值班在线")
+                elif heartbeat:
+                    service.update(state="bad",label="后台值班心跳中断")
+            except (ValueError,TypeError):
+                pass
+        elif getattr(self, "mimo_serve", None):
+            try:
+                health = await asyncio.wait_for(self.mimo_serve.client().health(), timeout=3)
+                ready = health.get("ok") is True or health.get("healthy") is True
+                service.update(state="ok" if ready else "bad", label="运行服务可用" if ready else "运行服务不可用")
+            except Exception:
+                service.update(state="bad", label="运行服务不可达")
+        summary = {"label": "运行正常", "state": "ok"}
+        if attention or service["state"] == "bad" or monitoring["state"] == "bad" or open_inc:
+            summary = {"label": "存在待关注问题", "state": "warn"}
+        elif service["state"] == "unknown" or monitoring["state"] != "ok" or sources.get("prometheus_error"):
+            summary = {"label": "部分状态待确认", "state": "warn"}
         quiet = not need and not open_inc and not pending_actions and not unknown_actions
         data = {
             "ok": True,
@@ -2554,10 +2652,15 @@ class WebApp:
             "sources": sources,
             "health_ratio": health_ratio,
             "agent_state": agent_state,
+            "agent_service": service,
+            "monitoring": monitoring,
+            "attention_items": attention,
+            "attention_count": len(attention),
+            "summary": summary,
             "quiet": quiet,
             "node_watch": self.nodewatch.overview_summary() if self.nodewatch else {"level": "off", "peers": []},
         }
-        self._overview_cache = {"at": time.time(), "visible": visible, "data": data}
+        self._overview_cache = {"at": time.time(), "visible": visible, "user": sess.get("username"), "data": data}
         return _json(data)
 
     def _visible_asset_ids(self, sess: dict) -> set[str]:
@@ -2917,6 +3020,10 @@ class WebApp:
         data = dict(incident)
         inc_id = str(data["id"])
         generation = int(data.get("generation") or 1)
+        occurrence = self.db.query_one(
+            "SELECT at FROM events WHERE incident_id=? AND type IN ('generation_bumped','incident_reopened','incident_opened') ORDER BY id DESC LIMIT 1",
+            (inc_id,))
+        data["occurrence_started_at"] = occurrence["at"] if occurrence else data.get("created_at")
         operations = []
         for row in self.db.query(
             "WITH latest AS (SELECT action_id,MAX(id) AS id FROM audit_log"
@@ -2971,11 +3078,29 @@ class WebApp:
     async def api_loops(self, request: web.Request) -> web.Response:
         """Current incident evidence and session execution, with retired records marked as history."""
         sess = self._require_auth(request)
-        limit = int(request.rel_url.query.get("limit", "50"))
-        loops = self.incidents.list_closed_loops(limit=limit)
         visible = self._visible_asset_ids(sess)
-        loops = [self._incident_execution_view(loop) for loop in loops if loop.get("asset_id") in visible]
-        return _json({"ok": True, "loops": loops})
+        query = request.rel_url.query
+        try:
+            limit = min(100, max(1, int(query.get("limit", "30"))))
+            offset = max(0, int(query.get("offset", "0")))
+        except ValueError:
+            return _json({"ok":False,"error":"invalid_pagination"},400)
+        clauses, params = [], []
+        marks = ",".join("?" for _ in visible)
+        clauses.append("(asset_id=''" + (f" OR asset_id IN ({marks})" if marks else "") + ")")
+        params.extend(sorted(visible))
+        status = query.get("status", "all")
+        if status == "active": clauses.append("status='open'")
+        elif status == "history": clauses.append("status<>'open'")
+        term = str(query.get("query", ""))[:120]
+        if term:
+            clauses.append("(instr(lower(title),lower(?))>0 OR instr(lower(asset_id),lower(?))>0 OR instr(lower(object_id),lower(?))>0)")
+            params.extend([term]*3)
+        where = " WHERE " + " AND ".join(clauses)
+        total = self.db.query_one("SELECT COUNT(*) AS n FROM incidents"+where,tuple(params))["n"]
+        rows = self.db.query("SELECT id FROM incidents"+where+" ORDER BY updated_at DESC,id LIMIT ? OFFSET ?",(*params,limit,offset))
+        loops = [self._incident_execution_view(self.incidents.get_incident(row["id"])) for row in rows]
+        return _json({"ok": True, "loops": loops, "total":total, "offset":offset, "limit":limit})
 
     async def api_incident_detail(self, request: web.Request) -> web.Response:
         sess = self._require_auth(request)
@@ -2983,7 +3108,7 @@ class WebApp:
         inc = self.incidents.get_incident(inc_id)
         if not inc:
             return _json({"ok": False, "error": "not_found"}, 404)
-        if inc.get("asset_id") not in self._visible_asset_ids(sess):
+        if inc.get("asset_id") and inc.get("asset_id") not in self._visible_asset_ids(sess):
             return _json({"ok": False, "error": "permission_denied"}, 403)
         inc = self._incident_execution_view(inc)
         # 附加人话摘要
@@ -3928,12 +4053,14 @@ class WebApp:
         # 示例资产 / 未接入监控：明确区分，不伪装成采集故障
         sample = self._is_sample_asset(row)
         not_onboarded = self._monitor_not_onboarded(overview)
+        panels = await self._dashboards().render(asset_id,history,range_key)
         return _json(
             {
                 "ok": True,
                 "asset": dict(row),
                 "overview": overview,
                 "history": history,
+                "panels": panels,
                 "health": health,
                 "sample": sample,
                 "monitor_not_configured": not_onboarded,

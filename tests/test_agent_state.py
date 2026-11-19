@@ -32,9 +32,9 @@ class AgentStateTests(unittest.TestCase):
     def add_session(self, sid="s1", *, status="open", remote_status="none"):
         t = now()
         self.db.execute(
-            "INSERT INTO duty_sessions(id,title,origin,status,remote_status,created_at,updated_at)"
-            " VALUES(?, 't', 'auto', ?, ?, ?, ?)",
-            (sid, status, remote_status, t, t),
+            "INSERT INTO duty_sessions(id,title,origin,status,remote_status,created_at,updated_at,last_activity_at)"
+            " VALUES(?, 't', 'auto', ?, ?, ?, ?, ?)",
+            (sid, status, remote_status, t, t, t),
         )
 
     def test_idle_by_default(self):
@@ -90,7 +90,7 @@ class AgentStateTests(unittest.TestCase):
         # 久未活动且无未结工单的遗留 error 状态不算现行异常
         self.add_session(remote_status="error")
         self.db.execute(
-            "UPDATE duty_sessions SET updated_at=? WHERE id='s1'",
+            "UPDATE duty_sessions SET last_activity_at=? WHERE id='s1'",
             (now() - 30 * 86400,),
         )
         self.assertEqual(self.state()["state"], "idle")

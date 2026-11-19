@@ -15,6 +15,7 @@ import logging
 import re
 import secrets as pysecrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any
 
 from .db import Database, new_id, now
@@ -182,6 +183,7 @@ def _is_cron5(expr: str) -> bool:
     return all(CRON_FIELD_RE.match(p) and p for p in parts)
 
 
+@lru_cache(maxsize=256)
 def _cron_field_values(field: str, lo: int, hi: int) -> set[int] | None:
     """解析单个 cron 字段为取值集合；非法返回 None。"""
     out: set[int] = set()
@@ -591,6 +593,7 @@ class ExtTxService:
             d["schedule"] = {}
         d.pop("schedule_json", None)
         d["enabled"] = bool(d.get("enabled"))
+        d["reporting"] = self.reporting_state(d)
         for k in (
             "alert_on_failure",
             "alert_on_recovery",
@@ -617,6 +620,52 @@ class ExtTxService:
             for t in toks
         ]
         return d
+
+    def reporting_state(self, tx: dict, *, at: float | None = None) -> dict:
+        """Freshness of observations is independent of the last run's outcome."""
+        t = now() if at is None else at
+        mode = tx.get("watch_mode") or "off"
+        if not tx.get("enabled"):
+            return {"state": "dim", "label": "已停用"}
+        collector = self.db.query_one("SELECT status FROM ext_runs WHERE transaction_id=? AND report_kind='collector' ORDER BY reported_at DESC,id DESC LIMIT 1",(tx["id"],))
+        if collector and collector["status"] in ("failure","timeout","unknown"):
+            return {"state":"warn", "label":"采集异常，执行状态待确认"}
+        if mode == "off":
+            return {"state": "dim", "label": "未配置周期监测"}
+        grace = int(tx.get("grace_sec") if tx.get("grace_sec") is not None else DEFAULT_GRACE_SEC)
+        last = float(tx.get("last_report_at") or 0)
+        if mode == "heartbeat":
+            interval = int(tx.get("expect_interval_sec") or 0)
+            if interval <= 0:
+                return {"state": "dim", "label": "未配置上报周期"}
+            due = (last or float(tx.get("created_at") or t)) + interval + grace
+            return {"state": "warn" if t > due else "ok" if last else "dim",
+                    "label": "上报逾期" if t > due else "上报正常" if last else "等待首次上报", "deadline": due}
+        schedule = tx.get("schedule") or {}
+        if not schedule:
+            return {"state": "dim", "label": "未配置执行计划"}
+        if schedule.get("kind") == "cron":
+            # Find only the latest due minute, rather than materializing every
+            # minute of eight days for each row on every page refresh.
+            expr = str(schedule.get("expr") or "")
+            tz = _tzinfo(str(schedule.get("tz") or "UTC"))
+            expected = []
+            if _is_cron5(expr):
+                end = int((t-grace)//60)*60
+                for minute in range(32*24*60):
+                    stamp = end-minute*60
+                    if stamp < float(tx.get("created_at") or 0): break
+                    if _cron_match_dt(expr, datetime.fromtimestamp(stamp, tz)):
+                        expected = [stamp]; break
+        else:
+            expected = expected_run_times(schedule, now_ts=t-grace, lookback_sec=min(32*86400, max(8*86400, int(schedule.get("interval_sec") or 0)*2)))
+        due_runs = [exp for exp in expected if exp >= float(tx.get("created_at") or 0)]
+        if not due_runs:
+            return {"state": "dim", "label": "等待计划执行"}
+        exp = max(due_runs)
+        hit = self.db.query_one("SELECT 1 FROM ext_runs WHERE transaction_id=? AND report_kind='run' AND (reported_at BETWEEN ? AND ? OR client_ts BETWEEN ? AND ?) LIMIT 1",
+                                (tx["id"], exp-max(300, grace//2), exp+grace, exp-max(300, grace//2), exp+grace))
+        return {"state": "ok" if hit else "warn", "label": "按计划上报" if hit else "计划执行未上报", "deadline": exp+grace}
 
     # ------------------------------------------------------------------
     # Token

@@ -22,6 +22,15 @@ def tool(identity="tool-1", status="completed", at=22, **state):
 
 
 class NativeActivityTests(unittest.TestCase):
+    def test_discovered_gateway_tool_keeps_the_actual_target_and_read_channel(self):
+        part=tool(status='running',input={'name':'host.exec','arguments':{'asset_id':'host','channel':'read','command':'secret'}})
+        part['tool']='ayana_tools_call'
+        result=project_native_activity([user(),assistant([part])],remote_id='native')
+        self.assertEqual(result['current']['tool'],'ayana_host_exec')
+        self.assertEqual(result['current']['target'],'host')
+        self.assertEqual(result['current']['channel'],'read')
+        self.assertNotIn('secret',json.dumps(result))
+
     def test_current_round_only_and_no_reasoning_commands_outputs_or_secrets(self):
         messages = [user("user-old", 1), assistant([tool("old", "running")], parent="user-old"), user(),
                     assistant([{"type": "reasoning", "text": "SECRET reasoning"}, {"type": "text", "text": "SECRET narrative"},

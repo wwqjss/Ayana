@@ -442,7 +442,7 @@ class SessionBridge:
         if self.knowledge is not None:
             try:
                 ctx = self.knowledge.investigation_context(asset_id, object_id)
-                text = (ctx.get("context_text") or "").strip()
+                text = (ctx.get("context_text") or "").strip()[:600]
                 if text:
                     lines += ["## Knowledge 命中", text, ""]
                 else:
@@ -475,7 +475,7 @@ class SessionBridge:
             "",
             "## 任务",
             "判断这些故障是否同源；同源合并处理，异源分别调查。",
-            "SSH 成功 ≠ 恢复，必须指标/探针验证。写操作需按当前审批策略执行。",
+            "命令成功不等于恢复，必须核对指标或探针。使用当前会话账号组与工具权限；用 task.report 提交结果。",
         ]
         return "\n".join(lines)
 

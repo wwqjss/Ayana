@@ -88,7 +88,7 @@ class NativeCheckToolContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.query_one("SELECT count(*) FROM session_write_ops WHERE status='unknown'")[0], 0)
 
     async def test_constraints_expose_native_monitor_contract_without_prometheus(self):
-        response = await self.call('ops.constraints', {})
+        response = await self.call('ops.constraints', {'category':'checks'})
         self.assertFalse(response['native_checks']['requires_prometheus'])
         self.assertIn('curl', response['native_checks']['command_programs'])
         self.assertIn('argv', response['native_checks']['params']['command'])

@@ -103,6 +103,9 @@ class TestMcpTools(unittest.TestCase):
             names,
             {
                 "host.exec",
+                "tools.search", "tools.call", "task.report",
+                "dashboard.list", "dashboard.upsert", "dashboard.remove", "dashboard.preview",
+                "ram.capabilities", "ram.query", "ram.exec",
                 "metrics.query",
                 "incident.list",
                 "incident.get",
@@ -226,13 +229,9 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(init["result"]["serverInfo"]["name"], "ayana-mcp")
         lst = await srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        self.assertEqual(len(lst["result"]["tools"]), 23)
+        self.assertEqual(len(lst["result"]["tools"]), 6)
         self.assertEqual({tool["name"] for tool in lst["result"]["tools"]}, {
-            "host.exec", "metrics.query", "incident.list", "incident.get", "incident.note", "incident.close",
-            "knowledge.query", "knowledge.get", "knowledge.upsert", "asset.list", "session.get",
-            "session.write_ops", "session.claim", "session.remote", "ops.constraints",
-            "ops.loop_status", "config.prom_target_add", "config.prom_target_update", "config.prom_target_delete",
-            "config.check_list", "config.check_add", "config.check_update", "config.check_delete",
+            "host.exec", "incident.get", "ops.constraints", "tools.search", "tools.call", "task.report",
         })
         call = await srv.handle(
             {

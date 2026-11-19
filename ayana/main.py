@@ -1055,6 +1055,8 @@ class App:
         """值班会话归档倒计时 tick + 标题刷新。"""
         while not self._stop.is_set():
             try:
+                if getattr(self,"agent_mode","mimo") == "mimo" and getattr(self,"mimo_serve",None):
+                    await self.duty.retry_delete_stops(self.mimo_serve.client())
                 self.duty.tick_archives()
             except Exception as e:  # noqa: BLE001
                 log.warning("duty tick_archives failed: %s", e)

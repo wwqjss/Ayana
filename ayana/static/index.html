@@ -10,7 +10,7 @@
 
 <title>Ayana</title>
 
-<link rel="stylesheet" href="/static/app.css?v=20261110-design-system-v3">
+<link rel="stylesheet" href="/static/app.css?v=20261118-workspace">
 
 <link rel="stylesheet" href="/static/workbench.css?v=20261110-design-system-v3">
 
@@ -134,6 +134,10 @@
           <span>资源</span>
         </button>
         <div class="nav-group-label">记录与管理</div>
+        <button data-tab="external" class="tab" type="button" title="外部任务">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 3-3 3m6 0h4"/></svg>
+          <span>外部任务</span>
+        </button>
         <button data-tab="audit" class="tab" type="button" title="审计">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7 3.5h10a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg>
           <span>审计</span>
@@ -214,21 +218,17 @@
 
       <section id="tab-incidents" class="tab-panel hidden">
 
-        <div class="subnav" id="incidents-subnav">
-          <button data-sub="list" class="subtab active">事件列表</button>
-          <button data-sub="ext" class="subtab">外部事务</button>
-        </div>
-
         <div id="incidents-sub-list" class="subpanel">
           <div id="incidents-list"></div>
         </div>
-
-        <div id="incidents-sub-ext" class="subpanel hidden">
+      </section>
+      <section id="tab-external" class="tab-panel hidden">
+        <div id="external-content">
           <div class="card">
-            <h2>外部事务</h2>
-            <p class="muted small">外部脚本通过 API 上报执行状态，Ayana 统一记录、告警与通知。不与具体业务耦合。</p>
+            <h2>外部任务</h2>
+            <p class="muted small">查看备份、证书续期和外部脚本的执行与上报情况。异常会关联到事件。</p>
             <div class="row-actions" style="margin-bottom:12px">
-              <button class="btn primary" id="ext-tx-create-btn" type="button">创建事务</button>
+              <button class="btn primary" id="ext-tx-create-btn" type="button">接入任务</button>
               <button class="btn" id="ext-tx-refresh" type="button">刷新</button>
             </div>
             <div id="ext-tx-list"></div>
@@ -240,7 +240,7 @@
             <div id="ext-tx-detail"></div>
           </div>
           <div class="card hidden" id="ext-tx-form-card">
-            <h2 id="ext-tx-form-title">创建外部事务</h2>
+            <h2 id="ext-tx-form-title">接入外部任务</h2>
             <div id="ext-tx-form"></div>
           </div>
           <div class="card">
@@ -472,6 +472,7 @@
             <div class="aw-left-head">
               <button type="button" class="btn primary small" id="aw-new-session">+ 新建会话</button>
               <button type="button" class="btn ghost small" id="aw-settings-btn" title="Agent 设置">设置</button>
+              <button type="button" class="btn ghost small" id="aw-pending">待处理执行</button>
             </div>
             <div class="aw-session-list" id="aw-session-list"></div>
           </aside>
@@ -1128,9 +1129,10 @@
 <script src="/static/xterm/xterm-addon-fit.js"></script>
 <script src="/static/terminal_clipboard.js?v=20261027-lifecycle2"></script>
 
-<script src="/static/app.js?v=20261110-design-system-v3"></script>
+<script src="/static/app.js?v=20261118-workspace"></script>
+<script src="/static/dashboards.js?v=20261118-workspace"></script>
 <script src="/static/settings.js?v=20261110-design-system-v3"></script>
-<script src="/static/workbench.js?v=20261110-design-system-v3"></script>
+<script src="/static/workbench.js?v=20261118-workspace"></script>
 
 </body>
 

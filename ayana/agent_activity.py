@@ -52,17 +52,25 @@ def _object(value: Any) -> dict:
 
 
 def _tool_identity(tool: str, inputs: dict) -> tuple[str, dict]:
-    if tool != "mcp_tool_use":
+    if tool not in ("mcp_tool_use", "ayana_tools_call", "tools.call"):
         return tool, inputs
     # MiMo's native wrapper contains the actual Ayana tool and its arguments.
     # Only this verified shape and the current registered tool names qualify;
     # never recursively search arbitrary arguments, command text or outputs.
     from .mcp_tools import TOOL_SPECS
     allowed = {"ayana_" + spec["name"].replace(".", "_") for spec in TOOL_SPECS}
-    name = inputs.get("name")
-    if not isinstance(name, str) or name not in allowed:
-        return "", {}
-    return name, _object(inputs.get("arguments"))
+    if tool == "mcp_tool_use":
+        name = inputs.get("name")
+        if not isinstance(name, str) or name not in allowed:
+            return "", {}
+        tool, inputs = name, _object(inputs.get("arguments"))
+    if tool in ("ayana_tools_call", "tools.call"):
+        name = inputs.get("name")
+        name = (name if name.startswith("ayana_") else "ayana_"+name.replace(".","_")) if isinstance(name,str) else ""
+        if name not in allowed or name in ("ayana_tools_call","ayana_tools_search"):
+            return "", {}
+        return name, _object(inputs.get("arguments"))
+    return tool, inputs
 
 
 def _error_code(value: Any) -> str:

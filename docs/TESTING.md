@@ -10,6 +10,30 @@ python -m pip install -e .
 
 ## 改动相关与核心回归
 
+### 未发布工作区改动（2026-11-18）
+
+新增针对性用例：
+
+```bash
+python -m unittest tests.test_workspace_improvements
+python -m unittest tests.test_lite_agent tests.test_lite_worker tests.test_p4_3_auto_investigate tests.test_agent_activity tests.test_live_execution_contract tests.test_mcp_check_contract
+node --test tests/test_native_workbench_ui.cjs tests/test_monitor_ui.cjs tests/test_incident_execution_ui.cjs
+```
+
+`test_workspace_improvements` 覆盖会话立即移除、后台停止失败与重试、未知执行保护、待处理聚合、面板持久化及并发版本、原生检查与自定义查询、按需工具权限、报告幂等／跨代次证据隔离、外部任务时效和通知措辞。面板接口测试通过真实本地 HTTP 路由、账号登录与主机监测服务核对预览、保存、版本冲突、删除、权限和数据缺失，只有外部指标响应使用模拟值。所有数据库与连接均为隔离夹具。
+
+可选真实浏览器检查（需 Playwright 和本地 Chromium；Windows 可使用 Edge）：
+
+```bash
+python tests/browser_workspace.py --channel msedge
+```
+
+脚本拦截全部网络请求，使用实际页面与静态资源，验证总览、移除后的记录、事件筛选／分页、独立外部任务页面、面板预览／增删／刷新保留以及窄屏布局；截图输出到临时目录，不连接在线 Ayana 或模型、主机。
+
+验证记录：工作区与公开文档补充检查 30 项通过，含 4 项真实 HTTP 接口测试；任务报告、通知、发现工具与轻量 Agent 等专项批次运行 161 项，160 项通过、1 项平台跳过；六组前端检查 134 项通过，实际浏览器操作通过。核心批次运行 340 项并报告 OK，但旧 `test_check_recovery` 的异步 `fail` 辅助函数覆盖了 unittest 同名断言方法，产生未 await 警告，该用例不能作为完整恢复证据验证的依据。
+
+全量摸底运行一次：1454 项，初次有 10 项失败、24 项错误、23 项跳过；本次涉及的迁移重入、默认面板读路径写入、工具目录契约和通知标题已修正，并分模块复测。仍有历史配置键、已删除权限表、缺失历史夹具及废弃提示词导入问题。SSH 迁移中遗漏 `watchdog_interval_sec` 的旧断言，以及连接／安全／设置前端的 DOM 夹具和旧窗口断言，在未修改 HEAD 上复现一致失败；没有为使这些旧断言通过而恢复已退役架构。不把这次全量摸底记作全绿。
+
 下面的用例在临时数据库和模拟连接上验证工单绑定、账号组、写事实、原生任务观察与恢复证据，不向生产主机执行命令。
 
 ```bash

@@ -151,7 +151,7 @@ class DutySessionManager:
         clauses: list[str] = []
         params: list[Any] = []
         if not include_deleted:
-            clauses.append("deleted_at=0")
+            clauses.append("deleted_at=0 AND delete_requested_at=0")
         if status:
             clauses.append("status=?")
             params.append(status)
@@ -166,7 +166,7 @@ class DutySessionManager:
 
     def open_auto_session(self) -> dict[str, Any] | None:
         row = self.db.query_one(
-            "SELECT * FROM duty_sessions WHERE origin='auto' AND status='open' AND deleted_at=0"
+            "SELECT * FROM duty_sessions WHERE origin='auto' AND status='open' AND deleted_at=0 AND delete_requested_at=0"
             " ORDER BY created_at DESC LIMIT 1"
         )
         return dict(row) if row else None
@@ -192,8 +192,8 @@ class DutySessionManager:
         row = self.db.query_one(
             "SELECT d.* FROM session_incidents si JOIN duty_sessions d ON d.id=si.session_id"
             " WHERE si.incident_id=? ORDER BY"
-            " CASE WHEN d.origin='auto' AND d.deleted_at=0 AND d.status='open' THEN 0"
-            " WHEN d.origin IN ('auto','legacy_auto') AND d.deleted_at=0 THEN 1"
+            " CASE WHEN d.origin='auto' AND d.deleted_at=0 AND d.delete_requested_at=0 AND d.status='open' THEN 0"
+            " WHEN d.origin IN ('auto','legacy_auto') AND d.deleted_at=0 AND d.delete_requested_at=0 THEN 1"
             " WHEN d.origin IN ('auto','legacy_auto') THEN 2 ELSE 3 END, d.updated_at DESC LIMIT 1",
             (incident_id,),
         )
@@ -231,7 +231,7 @@ class DutySessionManager:
         """Reserve the one automatic slot in a SQLite write transaction."""
         with self.db.tx() as conn:
             if not conn.in_transaction: conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("SELECT * FROM duty_sessions WHERE origin='auto' AND status='open' AND deleted_at=0 ORDER BY created_at DESC LIMIT 1").fetchone()
+            existing = conn.execute("SELECT * FROM duty_sessions WHERE origin='auto' AND status='open' AND deleted_at=0 AND delete_requested_at=0 ORDER BY created_at DESC LIMIT 1").fetchone()
             if existing:
                 sid = existing["id"]
                 conn.execute("UPDATE duty_sessions SET archive_due_at=0,updated_at=? WHERE id=?", (now(),sid))
@@ -373,9 +373,9 @@ class DutySessionManager:
             if not conn.in_transaction:conn.execute("BEGIN IMMEDIATE")
             session=self.get(session_id)
             if not session:return {"ok":False,"error":"session_unavailable"}
-            if session.get("deleted_at"):return {"ok":True,"deleted":True,"session_id":session_id}
+            if session.get("deleted_at"):return {"ok":True,"removed":True,"deleted":True,"cleanup_pending":False,"session_id":session_id}
             blockers=self.deletion_blockers(session_id)
-            if blockers and not stop:
+            if blockers and not stop and not session.get("delete_requested_at"):
                 msg = "会话仍有任务或结果待确认，可选择停止并删除。"
                 if "write_result_pending" in blockers or "action_result_pending" in blockers:
                     msg = "存在待核销的执行结果，请先在执行与验证中人工核销；其余任务可停止后删除。"
@@ -389,11 +389,31 @@ class DutySessionManager:
             if ids:
                 marks=",".join("?" for _ in ids)
                 conn.execute("UPDATE investigation_jobs SET status='cancelled',phase='user_deleted',last_error='session_deleted',lease_expires_at=0,updated_at=? WHERE incident_id IN ("+marks+") AND status='queued'",(t,*ids))
-            self.record_event(session_id,type="session_delete_requested",title="已请求停止并删除" if blockers else "已请求删除",payload={"actor":actor,"stop":stop})
-            self.db.audit("web_user",actor,"agent_session_delete_requested",detail={"session_id":session_id,"stop":stop,"blockers":blockers},channel="web")
+            if not session.get("delete_requested_at"):
+                self.record_event(session_id,type="session_delete_requested",title="会话已移除，后台继续停止和核对任务",payload={"actor":actor,"stop":stop})
+                self.db.audit("web_user",actor,"agent_session_delete_requested",detail={"session_id":session_id,"stop":stop,"blockers":blockers},channel="web")
         self.tick_deletions(session_id=session_id)
         session=self.get(session_id)
-        return {"ok":True,"session_id":session_id,"deleted":bool(session.get("deleted_at")),"pending":not bool(session.get("deleted_at")),"blockers":self.deletion_blockers(session_id),**self.task_info(session_id)}
+        pending = not bool(session.get("deleted_at"))
+        return {"ok":True,"session_id":session_id,"removed":True,"deleted":not pending,"pending":pending,"cleanup_pending":pending,
+                "message":"会话已移除；停止与结果核对可在待处理执行中查看。" if pending else "会话已移除。",
+                "blockers":self.deletion_blockers(session_id),**self.task_info(session_id)}
+
+    async def retry_delete_stops(self, client) -> None:
+        """Retry cancellation after restart; cancellation acknowledgement is not completion."""
+        rows = self.db.query("SELECT id,remote_session_id FROM duty_sessions WHERE delete_requested_at>0 AND deleted_at=0 AND remote_session_id<>'' AND delete_stop_attempt_at<? LIMIT 10", (now()-30,))
+        for row in rows:
+            sid = row["id"]
+            blockers = self.deletion_blockers(sid)
+            if not any(b.startswith("native_") or b in ("submission_unknown", "turn_active") for b in blockers):
+                continue
+            self.db.execute("UPDATE duty_sessions SET delete_stop_attempt_at=? WHERE id=?", (now(), sid))
+            try:
+                await asyncio.wait_for(client.abort(row["remote_session_id"]), timeout=8)
+                error = ""
+            except Exception:
+                error = "停止请求未确认，可重试停止；已有执行记录继续保留。"
+            self.db.execute("UPDATE duty_sessions SET delete_stop_error=? WHERE id=?", (error, sid))
 
     def tick_deletions(self, *, session_id: str = "") -> list[str]:
         sql="SELECT id FROM duty_sessions WHERE delete_requested_at>0 AND deleted_at=0"
@@ -445,10 +465,10 @@ class DutySessionManager:
         elif (runtime.get("receipt_status") in ("cancelled","canceled","aborted","interrupted","failed","error") or interrupted_job) and not busy:state="interrupted"
         elif busy:state="queued" if runtime.get("receipt_status") in ("queued","pending") else "running"
         else:state="idle"
-        labels={"deleted":"会话已删除","deleting":"正在停止并删除" if busy else "正在删除","unknown":"执行结果待核对","stopping":"正在暂停，等待任务停止","paused":"已暂停","archived":"已归档","interrupted":"任务已中断，等待恢复","queued":"消息已排队","running":"任务执行中","idle":"空闲"}
+        labels={"deleted":"会话已移除","deleting":"已移除 · 等待任务停止" if busy else "已移除 · 正在清理","unknown":"执行结果待核对","stopping":"正在暂停，等待任务停止","paused":"已暂停","archived":"已归档","interrupted":"任务已中断，等待恢复","queued":"消息已排队","running":"任务执行中","idle":"空闲"}
         del_blockers = self.deletion_blockers(session_id)
         if state == "deleting" and "write_result_pending" in del_blockers:
-            labels["deleting"] = "正在删除 · 执行结果待核销"
+            labels["deleting"] = "已移除 · 执行结果待核对"
         recoverable=runtime.get("receipt_status") in ("cancelled","canceled","aborted","interrupted","failed","error") and not busy and not unknown and not session.get("delete_requested_at") and session.get("status") == "open"
         return {"task_state":state,"task_state_label":labels[state],"can_recover":bool(recoverable),"deletion_blockers":del_blockers}
 

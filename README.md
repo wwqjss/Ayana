@@ -84,6 +84,7 @@ bash ayana-bootstrap.sh --system --agent-mode lite
 - [配置说明](docs/CONFIGURATION.md)
 - [日常运维与故障排查](docs/OPERATIONS.md)
 - [MCP 操作接口](docs/mcp-operations.md)
+- [会话、可配置面板与任务报告（未发布改动）](docs/WORKSPACE.md)
 - [版本说明](CHANGELOG.md)
 
 ## 开发

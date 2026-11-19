@@ -93,7 +93,8 @@ class LiteAgentRunnerTests(unittest.IsolatedAsyncioTestCase):
         from ayana.mcp_tools import TOOL_SPECS
         client = FakeClient(final())
         await self.run_agent(client, specs=TOOL_SPECS)
-        self.assertEqual(len(client.requests[0]["tools"]), len(TOOL_SPECS))
+        self.assertLess(len(client.requests[0]["tools"]), len(TOOL_SPECS))
+        self.assertIn("ayana_tools_search", {t["function"]["name"] for t in client.requests[0]["tools"]})
 
     async def test_tool_batch_executes_serially_in_model_order(self):
         sequence = []
@@ -108,6 +109,37 @@ class LiteAgentRunnerTests(unittest.IsolatedAsyncioTestCase):
                                       request(args={"asset_id": "b"}, ident="call_2")), final())
         await self.run_agent(client, callback=dispatch)
         self.assertEqual(sequence, ["start:a", "end:a", "start:b", "end:b"])
+
+    async def test_lazy_discovery_activates_callable_schema_and_report_ends_without_json(self):
+        from ayana.tool_catalog import SEARCH_SPEC
+        from ayana.task_reports import REPORT_SPEC
+        async def dispatch(name,args):
+            if name == 'task.report': return {'ok':True,'report_id':'report1','report':{'status':'partial','summary':'Waiting for evidence'}}
+            return {'ok':True,'asset_id':'host-1'}
+        client=FakeClient(turn(request('ayana_tools_search',{'category':'observe'})),
+                          turn(request(ident='call_2')),
+                          turn(request('ayana_task_report',{'summary':'Waiting for evidence','outcome':'partial'},ident='call_3')))
+        result=await self.run_agent(client,specs=[SEARCH_SPEC,READ,REPORT_SPEC],callback=dispatch)
+        initial={t['function']['name'] for t in client.requests[0]['tools']}
+        discovered={t['function']['name'] for t in client.requests[1]['tools']}
+        self.assertNotIn('ayana_asset_get',initial)
+        self.assertIn('ayana_asset_get',discovered)
+        self.assertEqual(json.loads(client.requests[1]['messages'][-1]['content'])['tools'][0]['callable_name'],'ayana_asset_get')
+        self.assertEqual(result['report_id'],'report1')
+        self.assertEqual(result['lite_agent']['stop_reason'],'reported')
+        self.assertEqual(len(client.requests),3)
+
+    async def test_new_report_contract_does_not_parse_trailing_json(self):
+        from ayana.task_reports import REPORT_SPEC
+        result=await self.run_agent(FakeClient(final()),specs=[REPORT_SPEC])
+        self.assertEqual(result['lite_agent']['stop_reason'],'report_missing')
+
+    async def test_malformed_batch_with_report_is_rejected_before_dispatch(self):
+        from ayana.task_reports import REPORT_SPEC
+        malformed={'id':'call_2','type':'function','function':'invalid'}
+        result=await self.run_agent(FakeClient(turn(request('ayana_task_report',{'summary':'test','outcome':'partial'}),malformed)),specs=[REPORT_SPEC])
+        self.assertEqual(result['lite_agent']['stop_reason'],'llm_response_format')
+        self.assertEqual(self.dispatched,[])
 
     async def test_no_tools_are_added_to_the_supplied_allowlist(self):
         client = FakeClient(turn(request("ayana_host_exec", {"command": "anything"})), final())

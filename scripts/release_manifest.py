@@ -4,7 +4,7 @@ from pathlib import Path
 PUBLIC_FILES = (
     'README.md', 'LICENSE', 'CHANGELOG.md', 'pyproject.toml', 'config.example.json',
     'docs/README.md', 'docs/INSTALL.md', 'docs/CONFIGURATION.md', 'docs/OPERATIONS.md',
-    'docs/TESTING.md', 'docs/mcp-operations.md',
+    'docs/TESTING.md', 'docs/mcp-operations.md', 'docs/WORKSPACE.md',
     'deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/ayana-setup.sh',
     'deploy/installation.py', 'deploy/layout_migration.py', 'deploy/ayana.service', 'deploy/ayana-agent-runtime.service',
     'scripts/gen-secrets.py', 'scripts/export_retired_tables.py',

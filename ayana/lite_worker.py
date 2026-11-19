@@ -26,6 +26,7 @@ LITE_TOOLS = frozenset({
     "host.exec", "metrics.query", "incident.get", "incident.note",
     "knowledge.query", "knowledge.get", "asset.list", "config.check_list",
     "ops.constraints",
+    "task.report", "tools.search",
 })
 VERIFY_SPEC = {
     "name": "incident.verify",
@@ -33,14 +34,8 @@ VERIFY_SPEC = {
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     "annotations": {"readOnlyHint": True},
 }
-LITE_INSTRUCTIONS = """你是 Ayana 的后台自动值班 Agent，没有聊天界面或人工终端。
-只处理当前工单及其故障代次，先调查证据，再用当前 SSH 账号组执行必要修复。
-实际提供的工具是唯一可调用范围。不要创建其他会话、修改监控配置、接入来源或自行更改权限。
-修复后调用 ayana_incident_verify 重新核对原生检查和恢复证据。
-不能用 incident.close 或模型自报的 verified_recovered 来结案。
-同一失败方案最多两次，无进展必须停止；写结果未知时立即停止并通知，禁止盲目重放。
-结束时输出提示中要求的结构化结论。未确认恢复时诚实记录 partial/failed。
-"""
+LITE_INSTRUCTIONS = """后台值班仅处理当前工单及故障代次。用当前 SSH 账号组完成调查和必要修复，不创建会话或改变接入与权限。
+修复后调用 ayana_incident_verify 核对真实恢复；写结果未知时立即停止。结束前使用 ayana_task_report。"""
 
 
 class LiteStopped(RuntimeError):
@@ -309,7 +304,11 @@ class LiteInvestigator(AutoInvestigator):
                 args["incident_id"] = incident_id
                 if not self.config.closed_loop:
                     args["channel"] = "read"
-            result = await self.tools.call_for_session(name, args, authority_session_id=sid)
+            if name == "task.report":
+                result = await self.tools.call_for_session(name,args,authority_session_id=sid,
+                    report_task_key=f"lite:{incident_id}:{generation}:{round_no}",report_incident_id=incident_id,report_generation=generation)
+            else:
+                result = await self.tools.call_for_session(name, args, authority_session_id=sid)
             if self._pending_write(sid):
                 return {**result, "exec_state": "unknown", "stop_processing": True}
             return result
@@ -321,6 +320,12 @@ class LiteInvestigator(AutoInvestigator):
             result = {"status": "completed" if exc.code == "incident_recovered" else "partial",
                       "root_cause": "unknown", "facts": [], "unconfirmed": [] if exc.code == "incident_recovered" else [exc.code],
                       "lite_agent": {"stop_reason": exc.code}}
+            if exc.code == "incident_recovered":
+                from .task_reports import TaskReports
+                recorded = TaskReports(self.db).submit(sid, f"lite:{incident_id}:{generation}:{round_no}",
+                    {"summary":"监测已核对本次故障恢复。", "outcome":"completed"},
+                    incident_id=incident_id, generation=generation)
+                result.update(recorded["report"], report_id=recorded["report_id"])
         except BaseException:
             self._mark_claims_unknown(sid)
             raise
@@ -344,7 +349,7 @@ class LiteInvestigator(AutoInvestigator):
         with self.db.tx() as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
-            current = conn.execute("SELECT generation,title,asset_id FROM incidents WHERE id=?", (incident_id,)).fetchone()
+            current = conn.execute("SELECT generation,title,asset_id,object_id FROM incidents WHERE id=?", (incident_id,)).fetchone()
             if not current or int(current["generation"] or 1) != kwargs["generation"]:
                 conn.execute("UPDATE investigation_jobs SET status='cancelled',phase='superseded',lease_expires_at=0,updated_at=? "
                              "WHERE incident_id=? AND generation=? AND status='running'",
@@ -362,8 +367,15 @@ class LiteInvestigator(AutoInvestigator):
                         "write_result_unknown": "存在未确认的写操作，已停止重复执行",
                         "round_budget_exhausted": "已达到分析轮数上限", "tool_budget_exhausted": "已达到工具调用上限",
                         "context_budget_exhausted": "已达到上下文上限", "session_paused": "任务已暂停"}
-        label = f"{current['title'][:120]}（{current['asset_id'] or '未绑定主机'}）"
-        body = f"轻量值班 · {label}：{message}。" + (f"{explanations.get(reason, reason)}。" if reason else "")
+        from .fmt import _incident_subject
+        target, _ = _incident_subject(dict(current))
+        body = f"值班处理结果 · {target}\n状态：{message}"
+        if payload.get("summary"):
+            body += "\n说明：" + str(payload["summary"])[:300]
+        elif reason:
+            body += "\n说明：" + explanations.get(reason, "本轮处理已结束，请查看任务报告。")
+        if payload.get("next_steps"):
+            body += "\n后续：" + "；".join(str(step) for step in payload["next_steps"][:2])[:300]
         if mapping.get("session_id"):
             self.bridge.duty.add_message(mapping["session_id"], kind="lite_result", title="轻量值班结果",
                                          body=body, incident_id=incident_id,
@@ -440,6 +452,7 @@ async def run(cfg: dict) -> None:
                 raise RuntimeError("lite_worker_stopped")
             status = "busy" if worker._running else "idle" if worker.model_ready() else "waiting_configuration"
             write_attestation(attestation, status)
+            worker.db.execute("INSERT INTO agent_settings(key,value,updated_at,updated_by) VALUES('lite_worker_heartbeat',?,?,'worker') ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", (json.dumps({"at":now(),"status":status}), now()))
             try:
                 await asyncio.wait_for(stop.wait(), timeout=5)
             except asyncio.TimeoutError:

@@ -403,6 +403,14 @@ class Notifier:
                 from .fmt import fmt_incident_open, fmt_incident_resolved
 
                 if typ == "incident_resolved":
+                    start = self.db.query_one(
+                        "SELECT at FROM events WHERE incident_id=? AND at<=? AND type IN"
+                        " ('generation_bumped','incident_reopened','incident_opened') ORDER BY id DESC LIMIT 1",
+                        (inc_id, float(row.get("at") or 0) or float(d.get("resolved_at") or 0)))
+                    if start:
+                        d["occurrence_started_at"] = start["at"]
+                    if row.get("at"):
+                        d["resolved_at"] = row["at"]
                     return fmt_incident_resolved(d)
                 return fmt_incident_open(
                     d,

@@ -8,6 +8,7 @@
 | 配置路径、模型、SSH 账号组与监控接入 | [配置说明](CONFIGURATION.md) |
 | 日常操作、备份、状态核对与故障排查 | [运维手册](OPERATIONS.md) |
 | 查看 Agent 使用的工单、主机与配置工具 | [MCP 操作接口](mcp-operations.md) |
+| 了解未发布的会话移除、可配置面板与任务报告 | [工作区改动](WORKSPACE.md) |
 | 查看本次发布变化 | [版本说明](../CHANGELOG.md) |
 | 运行开发测试 | [测试说明](TESTING.md) |
 

@@ -190,7 +190,7 @@
     const labels = { executing: "正在等待执行结果", checking: "正在自动确认结果", pending: "等待自动确认结果", blocked: "自动确认暂受阻", failed: "执行失败，待人工核销", resolved: "已核实变更未生效", unsupported: "结果尚未确认" };
     return { label: labels[status] || "结果尚未确认", message: fact.message || (status === "executing" ? "变更已派发，正在等待执行端返回结果。" : pending ? writeReason(pending) : "任务尚未返回可靠结果。"), status, next_check_at: fact.next_check_at };
   }
-  function appendPendingResult(root, item) {
+  function appendPendingResult(root, item, canAdjudicate = true) {
     const check = item.reconciliation || {};
     const status = check.status || (item.status === "claimed" ? "executing" : item.status === "failed" ? "failed" : "unsupported");
     const labels = { executing: "正在等待执行结果", checking: "正在自动确认结果", pending: "等待自动确认结果", blocked: "自动确认暂受阻", failed: "执行失败，待人工核销", resolved: "已核实变更未生效", unsupported: "结果尚未确认" };
@@ -207,11 +207,11 @@
       el("summary", { text: "技术详情与人工处理" }),
       el("pre", { class: "aw-pend-technical", text: [`操作记录：${item.id || ""}`, item.incident_id ? `关联记录：${item.incident_id}` : "", item.tool ? `工具：${item.tool}` : "", item.result ? `原始结果：${item.result}` : "", check.evidence ? "自动确认依据：" + (typeof check.evidence === "string" ? check.evidence : JSON.stringify(check.evidence)) : ""].filter(Boolean).join("\n") }),
       el("p", { class: "aw-pend-meta", text: "仅供已掌握目标主机证据的维护人员处理。不确定时请保留待确认，勿按猜测解除保护。" }),
-      el("div", { class: "aw-pend-actions" }, [
+      el("div", { class: "aw-pend-actions" }, canAdjudicate ? [
         el("button", { type: "button", class: "btn ghost small", text: "确认已生效", onclick: () => adjudicateResult(item, "executed") }),
         el("button", { type: "button", class: "btn ghost small", text: "确认未执行", onclick: () => adjudicateResult(item, "not_executed") }),
         el("button", { type: "button", class: "btn ghost small", text: "保留待确认", onclick: () => adjudicateResult(item, "still_unknown") }),
-      ]),
+      ] : []),
     ]);
     const detailKey = state.currentId + ":" + item.id;
     details.open = state.resultDetails.has(detailKey);
@@ -310,6 +310,13 @@
     }
     if (res) {
       res.innerHTML = "";
+      const report = (d.reports || [])[0];
+      if (report) res.appendChild(el("div", {class:"aw-tool-fact"}, [
+        el("div", {class:"aw-fact-label", text:"最近任务报告 · " + fmtTime(report.created_at)}),
+        el("div", {class:"aw-fact-result", text:report.summary}),
+        el("div", {class:"aw-inc-meta", text:({completed:"任务完成",partial:"部分完成",failed:"未完成"}[report.status] || report.status) + (report.incident_id ? (report.verified_recovered ? " · 本次恢复已确认" : " · 本次未确认恢复") : "")}),
+        ...(report.next_steps || []).map(text => el("div", {class:"small",text:"后续：" + text})),
+      ]));
       const results = d.pending_write_results || [];
       const evs = (d.events || []).filter((e) =>
         ["tool_call", "tool_result", "action_proposed", "session_archived"].includes(e.type)
@@ -319,7 +326,7 @@
       const historical = (item) => latestAutomatic && Number(item.at || 0) < Number(latestAutomatic.created_at || 0);
       if (latestResult) appendToolResult(res, latestResult, historical(latestResult) ? "此前调用记录" : "最近结果");
       if (facts.error && (!latestResult || facts.error.id !== latestResult.id || facts.error.at !== latestResult.at)) appendToolResult(res, facts.error, historical(facts.error) ? "此前调用错误" : "最近调用错误");
-      if (!results.length && !evs.length && !latestResult && !facts.error && !automatic.length) res.appendChild(el("div", { class: "aw-muted", text: "暂无" }));
+      if (!report && !results.length && !evs.length && !latestResult && !facts.error && !automatic.length) res.appendChild(el("div", { class: "aw-muted", text: "暂无" }));
       results.forEach((item) => appendPendingResult(res, item));
       res.querySelectorAll("button").forEach((button) => { button.disabled = !manageable(); });
       evs.slice(-8).forEach((e) => {
@@ -332,6 +339,56 @@
     if (pendingDecisions.has(key)) return;
     if (!confirm("确认人工处理完成后恢复自治？将重置本轮失败计数并重新调查规划，历史审计保留。")) return;
     return decide("/api/incidents/" + encodeURIComponent(inc.incident_id) + "/resume", {}, key);
+  }
+  let executionViewId = "", executionViewVersion = 0;
+  async function openPendingExecutions() {
+    executionViewId = "";
+    const version = ++executionViewVersion;
+    const root = el("div", {}, [el("p", {class:"muted", text:"读取中…"})]);
+    appShowModal("待处理执行", [root]);
+    const response = await api("/api/agent/attention").catch(() => ({ok:false}));
+    if (version !== executionViewVersion) return;
+    root.replaceChildren();
+    if (!response.ok) { root.appendChild(el("p", {class:"error", text:"暂时无法读取，请重试。"})); return; }
+    for (const item of response.items || []) root.appendChild(el("div", {class:"aw-pend-card"}, [
+      el("strong", {text:item.title || "待处理事项"}),
+      el("p", {class:"small", text:(item.reasons || []).join("；")}),
+      el("button", {class:"btn small", text:"查看记录", onclick:() => item.session_id ? openSessionExecution(item.session_id) : window.openIncidentDetail(item.incident_id)}),
+    ]));
+    if (!(response.items || []).length) root.appendChild(el("p", {class:"muted", text:"暂无待处理事项。"}));
+    root.appendChild(el("button", {class:"btn ghost small", text:"刷新", onclick:openPendingExecutions}));
+  }
+  async function openSessionExecution(sid) {
+    executionViewId = sid;
+    const version = ++executionViewVersion;
+    const root = el("div", {}, [el("p", {class:"muted", text:"读取记录中…"})]);
+    appShowModal("执行记录", [root]);
+    const response = await api(sessionPath(sid)).catch(() => ({ok:false}));
+    if (version !== executionViewVersion) return;
+    root.replaceChildren();
+    if (!response.ok) { root.appendChild(el("p", {class:"muted", text:response.message || "记录已完成清理或暂不可用。"})); }
+    else {
+      const session = response.session || {};
+      root.appendChild(el("h4", {text:session.title || "会话执行记录"}));
+      root.appendChild(el("p", {text:session.delete_requested_at ? "会话已从列表移除。后台继续停止任务并核对执行结果。" : response.task_state_label || "查看执行状态"}));
+      if (session.delete_stop_error) root.appendChild(el("p", {class:"error small", text:session.delete_stop_error}));
+      (response.pending_write_results || []).forEach(item => appendPendingResult(root, item, response.can_adjudicate === true));
+      (response.reports || []).forEach(report => root.appendChild(el("div", {class:"aw-pend-card"}, [
+        el("strong", {text:"任务报告 · " + ({completed:"已完成",partial:"部分完成",failed:"未完成"}[report.status] || report.status)}),
+        el("p", {text:report.summary}), el("p", {class:"small muted", text:report.verified_recovered ? "恢复证据已确认" : "未确认恢复"}),
+        ...((report.next_steps || []).map(step => el("div", {class:"small", text:"后续：" + step}))),
+      ])));
+      const events=el("details", {}, [el("summary", {text:"查看过程记录"})]);
+      (response.events || []).slice().reverse().forEach(event => events.appendChild(el("p", {class:"small", text:fmtTime(event.created_at) + " · " + (event.title || event.type)})));
+      root.appendChild(events);
+      if (response.can_request_delete && session.delete_requested_at) root.appendChild(el("button", {class:"btn small", text:"重试停止任务", onclick:async () => {
+        const res=await api(sessionPath(sid), {method:"DELETE",body:JSON.stringify({stop:true})});
+        if (!res.ok) alert(res.message || "重试未完成");
+        await openSessionExecution(sid);
+      }}));
+    }
+    root.appendChild(el("div", {class:"modal-actions"}, [el("button", {class:"btn ghost small", text:"返回待处理", onclick:openPendingExecutions}),
+      el("button", {class:"btn small", text:"刷新", onclick:() => openSessionExecution(sid)})]));
   }
   function adjudicateResult(w, outcome) {
     const key = "wop:" + w.id;
@@ -350,9 +407,15 @@
     pendingDecisions.add(key);
     const sid = state.currentId, generation = state.generation;
     try {
-      const result = await api(path, { method: "POST", body: JSON.stringify(body) });
+      let result = await api(path, { method: "POST", body: JSON.stringify(body) });
+      if (result && result.error === "totp_required") {
+        const code = prompt("请输入当前的两步验证码，以确认执行结果。", "");
+        if (code === null) return;
+        result = await api(path, {method:"POST",body:JSON.stringify({...body,totp:code.trim()})});
+      }
       if (!result || !result.ok) alert(result && (result.message || result.error) || "操作未完成，请查看当前状态。");
       if (current(sid, generation)) await loadDetail(sid, generation);
+      if (executionViewId && $("modal") && !$("modal").classList.contains("hidden")) await openSessionExecution(executionViewId);
     } catch (_) { alert("请求未完成，请刷新核对操作状态。不要重复提交未确认的执行请求。"); }
     finally { pendingDecisions.delete(key); }
   }
@@ -495,7 +558,7 @@
       "resume-duty": "恢复此会话的自动值班接单？这不会自动重放未知操作。",
       recover: "继续当前中断任务？将沿用原生会话和权限，未知写操作不会自动重放。",
       delete: "删除此会话并从列表移除？关联工单和审计历史会保留。",
-      "delete-stop": "停止当前任务并删除此会话？结果尚未确认时会保留会话，关联工单和审计历史不删除。",
+      "delete-stop": "停止任务并移除此会话？尚未确认的执行会在待处理执行中继续追踪，工单和审计保留。",
     };
     if (!confirm(prompts[action])) return;
     state.lifecycleBusy = true; updateTermUi();
@@ -511,7 +574,7 @@
         await loadDetail(sid, generation); return;
       }
       ++state.taskEventVersion;
-      if (deleting && !response.pending) { await chooseAfterDeletion(sid, generation); return; }
+      if (deleting && (response.removed || !response.pending)) { await chooseAfterDeletion(sid, generation); return; }
       if (deleting && response.pending && state.detail && state.detail.session) state.detail.session.delete_requested_at = state.detail.session.delete_requested_at || Date.now() / 1000;
       const messages = {pause:"暂停值班请求已确认。", "resume-duty":"已恢复值班接单。", recover:"恢复请求已接受，正在核对原生任务状态。", delete:"删除正在等待安全确认。", "delete-stop":"正在停止并删除；确认完成前会话仍会保留。"};
       taskFeedback(response.message || messages[action]);
@@ -1017,6 +1080,7 @@
     bound = true;
     const handlers = {
       "aw-new-session": createSession, "aw-settings-btn": openAgentSettings,
+      "aw-pending": openPendingExecutions,
       "aw-term-reconnect": () => connectTerminal(), "aw-term-acquire": acquireControl,
       "aw-term-release": releaseControl, "aw-term-stop": abortCurrent,
       "aw-term-disconnect": () => { disconnectTerminal(); renderTerminalIdle(); notice("已离开当前视图，后台任务继续执行。"); },
@@ -1053,6 +1117,8 @@
     stopPoll(); disconnectTerminal();
   }
   window.openAgentSettings = openAgentSettings;
+  window.openPendingExecutions = openPendingExecutions;
+  window.openSessionExecution = openSessionExecution;
   window.renderAgentWorkbench = renderAgentWorkbench;
   window.suspendAgentWorkbench = suspendAgentWorkbench;
   window.agentWorkbenchState = state;

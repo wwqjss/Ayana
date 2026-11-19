@@ -269,7 +269,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "ops.constraints",
         "description": "读取当前生效的 MiMoCode 运维软约束文本（无进展/同方案失败/转人工）。",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {"category": {"type":"string","enum":["core","execution","cloud","checks","panels"]}, "if_version": {"type":"string","maxLength":64}}, "additionalProperties": False},
     },
     {
         "name": "ops.loop_status",
@@ -480,14 +480,22 @@ def _ram_resource_target(args: dict[str, Any]) -> str:
     return "ram:" + ":".join(p for p in parts if p)
 
 
+# One registry drives runtime admission, discovery, and dispatch contracts.
+from .tool_catalog import SEARCH_SPEC, CALL_SPEC, DASHBOARD_SPECS
+from .task_reports import REPORT_SPEC
+TOOL_SPECS.extend([SEARCH_SPEC, CALL_SPEC, REPORT_SPEC, *DASHBOARD_SPECS])
+
+
 class OpsTools:
     """把 HANDOFF §4 工具映射到 Ayana 服务。"""
 
     def __init__(self, ctx: OpsContext):
         self.ctx = ctx
 
-    def specs(self) -> list[dict[str, Any]]:
-        return [dict(s) for s in TOOL_SPECS]
+    def specs(self, *, compact: bool = False) -> list[dict[str, Any]]:
+        specs = [dict(s) for s in TOOL_SPECS]
+        core = {"tools.search","tools.call","ops.constraints","task.report","host.exec","incident.get"}
+        return [s for s in specs if s["name"] in core] if compact else specs
 
     def _with_authority(self, session_id: str, *, approved: bool = False) -> "OpsTools":
         from .agent_authority import AuthorityError, resolve_authority
@@ -523,8 +531,14 @@ class OpsTools:
             except AuthorityError as exc:
                 raise McpToolError(exc.code, str(exc)) from exc
             scoped = self._with_authority(authority["session_id"])
+            scoped.ctx.report_task_key = "turn:"+invocation_context["turnId"]
+            from .task_reports import TaskReports
+            reports = TaskReports(self.ctx.db)
+            reports.bind_turn(authority["session_id"], scoped.ctx.report_task_key)
             with session_ssh_scope(self.ctx.db,authority["session_id"]):
-                return await scoped._call(name, arguments)
+                result = await scoped._call(name, arguments)
+            reports.bind_turn(authority["session_id"], scoped.ctx.report_task_key)
+            return result
         return await self._call(name, arguments)
 
     async def call_approved(
@@ -539,6 +553,7 @@ class OpsTools:
 
     async def call_for_session(
         self, name: str, arguments: dict[str, Any], *, authority_session_id: str,
+        report_task_key: str = "", report_incident_id: str = "", report_generation: int | None = None,
     ) -> dict[str, Any]:
         """Trusted in-process worker entry; never registered as an MCP tool.
 
@@ -551,6 +566,9 @@ class OpsTools:
         if not session or session["status"] != "open":
             raise McpToolError("session_not_open", dispatch_not_started=True)
         scoped = self._with_authority(authority_session_id)
+        scoped.ctx.report_task_key = report_task_key
+        scoped.ctx.report_incident_id = report_incident_id
+        scoped.ctx.report_generation = report_generation
         with session_dispatch_guard(self.ctx.db, authority_session_id):
             return await scoped._call(name, arguments)
 
@@ -578,6 +596,13 @@ class OpsTools:
         if name == "action.execute":
             raise McpToolError("tool_retired", "action.execute is retired; use host.exec for session execution.")
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
+            "tools.search": self.tools_search,
+            "tools.call": self.tools_call,
+            "task.report": self.task_report,
+            "dashboard.list": self.dashboard_list,
+            "dashboard.upsert": self.dashboard_upsert,
+            "dashboard.remove": self.dashboard_remove,
+            "dashboard.preview": self.dashboard_preview,
             "host.exec": self.host_exec,
             "metrics.query": self.metrics_query,
             "ram.capabilities": self.ram_capabilities,
@@ -622,6 +647,63 @@ class OpsTools:
             raise McpToolError(e.code, str(e),getattr(e,"detail",{})) from e
         except Exception as e:  # noqa: BLE001 — 工具边界统一成结构化错误
             raise McpToolError("internal", f"{type(e).__name__}: {e}") from e
+
+    async def tools_search(self, args):
+        from .tool_catalog import search
+        return search(self.specs(),args)
+
+    async def tools_call(self, args):
+        from .lite_agent import _schema_valid
+        name = args.get("name")
+        if not isinstance(name,str) or name.startswith("tools."):
+            raise McpToolError("invalid_tool_name",dispatch_not_started=True)
+        name = name.removeprefix("ayana_") if name.startswith("ayana_") else name
+        spec = next((s for s in self.specs() if s["name"]==name or s["name"].replace(".","_")==name),None)
+        if not spec or spec["name"].startswith("tools.") or not _schema_valid(args.get("arguments"),spec["inputSchema"]):
+            raise McpToolError("invalid_tool_arguments","请先查找工具并按参数定义调用。",dispatch_not_started=True)
+        return await self._call(spec["name"],args["arguments"])
+
+    async def task_report(self, args):
+        from .task_reports import TaskReports, ReportError
+        try:
+            return TaskReports(self.ctx.db).submit(getattr(self.ctx,"authority_session_id",""),getattr(self.ctx,"report_task_key",""),args,
+                incident_id=getattr(self.ctx,"report_incident_id",""),generation=getattr(self.ctx,"report_generation",None))
+        except ReportError as error:
+            raise McpToolError("invalid_report",str(error),dispatch_not_started=True) from error
+
+    def _dashboards(self):
+        from .dashboards import Dashboards
+        return Dashboards(self.ctx.db,self.ctx.prom)
+
+    async def dashboard_list(self,args):
+        from .dashboards import METRICS
+        return {"ok":True,"panels":self._dashboards().list(args.get("asset_id","")),"metrics":METRICS}
+
+    async def dashboard_upsert(self,args):
+        self._require_write_mode("dashboard.upsert")
+        from .dashboards import PanelError
+        try:
+            with session_dispatch_guard(self.ctx.db,getattr(self.ctx,"authority_session_id","")):
+                return self._dashboards().upsert(args,actor=getattr(self.ctx,"authority_session_id","") or "mcp")
+        except PanelError as error: raise McpToolError("invalid_panel",str(error),dispatch_not_started=True) from error
+
+    async def dashboard_remove(self,args):
+        self._require_write_mode("dashboard.remove")
+        from .dashboards import PanelError
+        try:
+            with session_dispatch_guard(self.ctx.db,getattr(self.ctx,"authority_session_id","")):
+                return self._dashboards().remove(args.get("id"),revision=args.get("revision"),actor=getattr(self.ctx,"authority_session_id","") or "mcp")
+        except PanelError as error: raise McpToolError("invalid_panel",str(error),dispatch_not_started=True) from error
+
+    async def dashboard_preview(self,args):
+        from .dashboards import PanelError
+        from .monitor import HostMonitor
+        asset = self.ctx.db.query_one("SELECT prom_asset FROM assets WHERE id=?",(args.get("asset_id"),))
+        if not asset: raise McpToolError("asset_not_found",dispatch_not_started=True)
+        panel=args.get("panel",{})
+        history = await HostMonitor(self.ctx.prom).host_history(asset["prom_asset"] or args["asset_id"],args.get("range","1h")) if panel.get("source")=="metric" else {}
+        try: return await self._dashboards().evaluate(panel,asset_id=args["asset_id"],history=history,range_key=args.get("range","1h"))
+        except PanelError as error: raise McpToolError("invalid_panel",str(error),dispatch_not_started=True) from error
 
     async def _managed_mutation(self, name: str, args: dict[str, Any], fn: Any) -> dict[str, Any]:
         self._require_write_mode(name)
@@ -1316,17 +1398,30 @@ class OpsTools:
         c = getattr(self.ctx, "constraints", None)
         if c is None:
             raise McpToolError("unavailable", "constraints not wired")
-        from .formspec import get_form
-        form = get_form("checks")
-        command_field = next(field for field in form["fields"] if field["name"] == "params.cmd")
-        return {"ok": True, "constraints": c.current(), "native_checks": {
-            "requires_prometheus": False, "list_tool": "ayana_config_check_list",
-            "command_programs": command_field.get("allowed_programs", []),
-            "command_boundary": form.get("command_boundary", {}),
-            "params": {"service": {"unit": "nginx.service"},
-                       "port": {"protocol": "tcp", "port": 443},
-                       "command": {"argv": ["curl", "-q", "-fsS", "https://example.com/health"]}},
-        }}
+        from .ops_constraints import GUIDES
+        current = c.current()
+        category = args.get("category", "core")
+        if category not in {"core","checks",*GUIDES}:
+            raise McpToolError("invalid_category",dispatch_not_started=True)
+        if category != "checks":
+            response = {"ok":True,"category":category,"constraints":current if category=="core" else {"text":GUIDES[category]},"categories":["core","execution","cloud","checks","panels"]}
+        else:
+            from .formspec import get_form
+            form = get_form("checks")
+            command_field = next(field for field in form["fields"] if field["name"] == "params.cmd")
+            response = {"ok": True, "category":"checks", "native_checks": {
+                "requires_prometheus": False, "list_tool": "ayana_config_check_list",
+                "command_programs": command_field.get("allowed_programs", []),
+                "command_boundary": form.get("command_boundary", {}),
+                "params": {"service": {"unit": "nginx.service"},
+                           "port": {"protocol": "tcp", "port": 443},
+                           "command": {"argv": ["curl", "-q", "-fsS", "https://example.com/health"]}},
+            }}
+        import hashlib
+        response["version"] = hashlib.sha256(json.dumps(response,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:16]
+        if args.get("if_version") == response["version"]:
+            return {"ok":True,"not_modified":True,"category":category,"version":response["version"]}
+        return response
 
     async def ops_loop_status(self, args: dict[str, Any]) -> dict[str, Any]:
         loop = getattr(self.ctx, "ops_loop", None)

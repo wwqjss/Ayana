@@ -18,8 +18,13 @@ MiMoCode 在当前原生会话中通过 MCP 调查、执行、验证和维护监
 
 ## 工具一览
 
+未发布版本使用按需发现：`tools/list` 首次只返回 `tools.search`、`tools.call`、`ops.constraints`、`task.report`、`host.exec`、`incident.get` 六个入口。通过 `tools.search` 查分类及参数，再使用 `tools.call` 调用未直接展示的工具；仍由同一处理器执行权限、生命周期和台账校验。详见[工作区改动](WORKSPACE.md)。
+
 | 工具 | 用途 |
 | --- | --- |
+| `tools.search` / `tools.call` | 按分类发现工具，使用其原始参数调用 |
+| `task.report` | 提交当前任务的结构化报告，后台核对执行和恢复事实 |
+| `dashboard.list` / `dashboard.preview` / `dashboard.upsert` / `dashboard.remove` | 读取、预览及管理资源面板 |
 | `host.exec` | 在资产上执行命令（调查 channel=read / 执行 channel=write） |
 | `metrics.query` | 查询 Prometheus |
 | `incident.list` / `incident.get` / `incident.note` / `incident.close` | 工单 |

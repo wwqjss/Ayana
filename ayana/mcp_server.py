@@ -147,7 +147,7 @@ class McpStdioServer:
         if method == "ping":
             return _result(mid, {})
         if method == "tools/list":
-            return _result(mid, {"tools": self.tools.specs()})
+            return _result(mid, {"tools": self.tools.specs(compact=True)})
         if method == "tools/call":
             name = str(params.get("name") or "")
             args = params.get("arguments") or {}

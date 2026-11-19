@@ -24,6 +24,7 @@ class Element {
   get textContent() { return this._text + this.children.map(c => c.textContent).join(""); }
   set innerHTML(_) { this._text = ""; this.children = []; }
   appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...children) { this._text=""; this.children=children; }
   setAttribute(key, value) { this[key === "class" ? "className" : key] = value; }
   addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler); }
   focus() { this.focused = true; }
@@ -620,7 +621,7 @@ test("retired approval data cannot recreate action or write approval controls", 
     return result;
   });
   await env.window.renderAgentWorkbench();
-  assert.equal(html.includes('id="aw-pending"'),false);
+  assert.equal(html.includes('id="aw-pending"'),true); // Execution follow-up, never an approval queue.
   assert.equal(env.nodes.get("aw-results").querySelectorAll("button").length,0);
   assert.equal(env.calls.some(call => call.url.includes("/api/actions/") || call.url.includes("pending-writes")),false);
 });
@@ -801,6 +802,29 @@ test("safe delete sends stop false and removes only the confirmed session", asyn
   await env.window.renderAgentWorkbench(); await env.attach();await env.nodes.get("aw-delete-session").click();
   assert.deepEqual(env.calls.find(call=>call.method==="DELETE").body,{stop:false});
   assert.equal(env.window.agentWorkbenchState.currentId,"sess_b");assert.equal(env.calls.some(call=>call.url.endsWith("/abort")),false);
+});
+
+test("removed chat disappears immediately while unfinished execution remains reachable", async () => {
+  let removed=false,env;
+  env=environment(call=>{
+    if(call.method==='DELETE') {removed=true;return {ok:true,removed:true,pending:true};}
+    if(call.url.includes('/sessions?')) return {ok:true,sessions:removed?sessions.slice(1):sessions};
+    if(call.url==='/api/agent/attention') return {ok:true,items:[{title:'Old execution',session_id:'sess_a',reasons:['Execution result unknown']}]};
+    if(call.url==='/api/agent/sessions/sess_a') return {...env.defaultReply(call),can_delete:false,can_request_delete:true,can_adjudicate:false,pending_write_results:[{id:'w1',status:'unknown',target:'host'}],session:{...sessions[0],delete_requested_at:removed?1:0}};
+    return env.defaultReply(call);
+  });
+  await env.window.renderAgentWorkbench();
+  await env.nodes.get('aw-delete-stop').click();
+  assert.equal(env.window.agentWorkbenchState.currentId,'sess_b');
+  const terminalReads=env.calls.filter(call=>call.url.endsWith('/terminal')).length;
+  await env.nodes.get('aw-pending').click();
+  assert.ok(env.modals.at(-1).children[0].textContent.includes('Old execution'));
+  await modalButton(env,'查看记录').click();
+  const text=env.modals.at(-1).children[0].textContent;
+  assert.ok(text.includes('会话已从列表移除'));
+  assert.ok(text.includes('结果尚未确认'));
+  assert.equal(text.includes('确认已生效'),false);
+  assert.equal(env.calls.filter(call=>call.url.endsWith('/terminal')).length,terminalReads);
 });
 test("lifecycle rejection keeps the selected session and makes the backend reason visible", async () => {
   let env;env=environment(call=>call.url.endsWith("/pause")?{ok:false,error:"unknown_requires_review",message:"结果待核对，未暂停任务"}:env.defaultReply(call));

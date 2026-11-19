@@ -1307,3 +1307,35 @@ html { color-scheme: dark; scrollbar-color: #3d4652 #111318; scrollbar-width: th
 .group-members td { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); }
 .group-members tr:last-child td { border-bottom: none; }
 .group-members td.ops { text-align: right; white-space: nowrap; }
+
+/* Incident lists and configurable resource panels. */
+.list-toolbar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 0 16px; }
+.list-toolbar input { flex:1; min-width:180px; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); }
+.list-toolbar .muted:first-child { flex:1; }
+.table-scroll { overflow-x:auto; }
+.incident-table { min-width:720px; }
+.incident-table td { vertical-align:middle; }
+.incident-table td:first-child { max-width:420px; overflow-wrap:anywhere; }
+.ov-tile-button { cursor:pointer; text-align:left; font:inherit; color:inherit; }
+.ov-tile-button:hover { border-color:var(--acc); }
+.dashboard-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.dashboard-panel { min-width:0; overflow:hidden; }
+.dashboard-value { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:12px 0; }
+.dashboard-value strong { font-size:26px; }
+.dashboard-list { margin-top:16px; }
+.dashboard-row { display:flex; align-items:center; gap:10px; padding:12px 0; border-bottom:1px solid var(--line); }
+.dashboard-row > div { flex:1; min-width:0; overflow-wrap:anywhere; }
+.dashboard-form { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+.dashboard-field { display:flex; flex-direction:column; gap:6px; font-size:13px; min-width:0; }
+.dashboard-field[hidden] { display:none; }
+.dashboard-field input, .dashboard-field select, .dashboard-field textarea { width:100%; padding:8px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); }
+.dashboard-field input[type=checkbox] { width:auto; align-self:flex-start; }
+.dashboard-metrics { display:flex; gap:8px 12px; flex-wrap:wrap; }
+.dashboard-metrics label { display:flex; gap:5px; align-items:center; }
+@media (max-width:900px) {
+  .dashboard-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .dashboard-panel { grid-column:span 1 !important; }
+}
+@media (max-width:600px) {
+  .dashboard-grid, .dashboard-form { grid-template-columns:1fr; }
+}
