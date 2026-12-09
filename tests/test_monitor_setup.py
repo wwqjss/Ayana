@@ -14,7 +14,6 @@ from ayana.auth import AuthService
 from ayana.db import Database, now
 from ayana.health import host_health
 from ayana.monitor import PromError
-from ayana.access import AccessControl as Policy
 from ayana.web import SESSION_COOKIE, WebApp
 
 
@@ -37,50 +36,6 @@ class _FakeRequest:
 
     async def json(self):
         return self._body
-
-
-class AdminMonitorPermTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.db = Database(Path(self.tmp.name) / "t.db")
-        self.addCleanup(self.db.close)
-        self.addCleanup(self.tmp.cleanup)
-        insert_asset(self.db)
-        self.policy = Policy(self.db)
-        for username, admin in (("admin", 1), ("viewer", 0)):
-            self.db.execute(
-                "INSERT INTO users(username,password_hash,is_admin,created_at,updated_at) VALUES(?,?,?,?,?)",
-                (username, "test-hash", admin, now(), now()),
-            )
-
-    def test_admin_has_monitor_read_caps(self):
-        for cap in ("asset.summary", "probe.status", "promconfig.read", "promconfig.write"):
-            d = self.policy.check(
-                subject_type="web_user",
-                subject_id="admin",
-                capability=cap,
-                asset_id="host-a",
-                object_id="*",
-            )
-            self.assertTrue(d["allowed"], f"{cap} should be allowed for admin, got {d}")
-
-    def test_no_legacy_permission_tables(self):
-        # 旧 permissions/agent_ceiling 表已删除；注册/播种不再写授权规则
-        self.assertIsNone(self.db.query_one(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='permissions'"
-        ))
-        self.assertIsNone(self.db.query_one(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_ceiling'"
-        ))
-
-    def test_viewer_can_read_monitor_but_cannot_manage_it(self):
-        args = dict(subject_type="web_user", subject_id="viewer", asset_id="host-a")
-        self.assertTrue(self.policy.check(**args, capability="probe.status")["allowed"])
-        self.assertFalse(self.policy.check(**args, capability="promconfig.write")["allowed"])
-
-    def test_unknown_account_denied(self):
-        self.assertFalse(self.policy.check(subject_type="web_user", subject_id="absent",
-                                          capability="probe.status")["allowed"])
 
 
 class StatusSemanticsTests(unittest.TestCase):
@@ -128,7 +83,6 @@ class SetupMonitorApiTests(unittest.IsolatedAsyncioTestCase):
         self.webapp = WebApp(
             self.db,
             self.auth,
-            Policy(self.db),
             None,
             _Prom(),
             static_dir=static,

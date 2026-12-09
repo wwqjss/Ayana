@@ -14,7 +14,6 @@ from pathlib import Path
 
 # 需要随机生成的秘密键。与 ayana.config.SECRET_KEYS 中的"真秘密"对齐。
 KEYS = (
-    "onewbot_token",
     "webhook_token",
     "web_auth_pepper",
     "totp_encrypt_key",

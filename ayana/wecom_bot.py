@@ -1,8 +1,7 @@
-"""企微智能机器人命令入口：复用 QQBot 业务分发，权限由本渠道管理员身份控制。
+"""企业微信机器人：统一消息入口 + 命令分发 + 频道适配。
 
-统一消息入口（与 QQ 一致）：
-- `@Ayana /cmd` → 斜杠命令（独立查询脚本，不经过任何模型）
-- `@Ayana -c <host> <cmd>` 与自然语言 → 返回使用提示
+- `@Ayana /alert`（或 `/告警`）→ 查询正在告警的事务（当前未恢复事件）
+- 其他输入 → 用法提示；不经过任何模型
 
 同时从收消息帧里提取并登记可推送目标（群 chatid / 单聊 userid），供 Web 勾选。
 入站/回复写入消息记录（可观测）。
@@ -11,32 +10,149 @@
 from __future__ import annotations
 
 import logging
-import socket
-import time
-import uuid
+import re
+from dataclasses import dataclass
 from typing import Any
 
-from .msgentry import error_reply, parse_entry
-from .qqbot import QQBot
+from .db import Database
+from .fmt import ZH_STAGE, ZH_STATUS
+from .incidents import IncidentService
+from .notify import Notifier
 
 log = logging.getLogger("ayana.wecom")
+
+# 唤醒词：@Ayana / @ayana / Ayana（行首或 @ 后）；@ 可省略
+WAKE_RE = re.compile(
+    r"^(?:@?(?:Ayana|ayana|AYANA)\b[\s:：]*)(.*)$",
+    re.DOTALL,
+)
+
+USAGE = "用法: @Ayana /alert 查询正在告警的事务"
+
+# 目标不可用与无权限统一文案（防资产枚举）
+ERR_TARGET_UNAVAILABLE = "目标不可用或无访问权限"
+
+ALERT_CMDS = frozenset({"/alert", "/告警"})
+
+
+@dataclass
+class ParsedEntry:
+    """解析结果。"""
+
+    kind: str  # slash | empty | unknown
+    text: str = ""
+    slash_cmd: str = ""
+    error: str = ""
+    error_hint: str = ""
+
+
+def parse_entry(raw: str) -> ParsedEntry:
+    """解析统一消息入口，不接触资产库、不做权限判定。"""
+    text = (raw or "").strip()
+    if not text:
+        return ParsedEntry(kind="empty")
+    m = WAKE_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+    if not text:
+        return ParsedEntry(kind="unknown", error="unknown", error_hint=USAGE)
+    if not text.startswith("/"):
+        return ParsedEntry(kind="unknown", error="unknown", error_hint=USAGE)
+    parts = text.split()
+    return ParsedEntry(
+        kind="slash",
+        text=text,
+        slash_cmd=parts[0].lower(),
+    )
+
+
+def error_reply(code: str, hint: str = "") -> str:
+    """生成不泄露资产信息的错误回复。"""
+    if code in ("denied", "not_found", "bad_host"):
+        return ERR_TARGET_UNAVAILABLE
+    return hint or USAGE
+
+
+def _zstatus(s: str) -> str:
+    return ZH_STATUS.get(s, s)
+
+
+def _zstage(s: str) -> str:
+    return ZH_STAGE.get(s, s)
 
 
 class WeComBot:
     """把 aibot 消息接到 Ayana 业务层，并发现推送目标。
 
     - 身份：from.userid → subject wecom_user
-    - 权限：仅本渠道配置的管理员可调查和批准，写操作逐次审批
+    - 权限：仅本渠道配置的管理员可查询
     - 发现：群聊记 chatid，单聊记 userid；可在 Web「已发现的推送目标」勾选保存
     """
 
-    def __init__(self, qqbot: QQBot, aibot_manager: Any, channel_store: Any = None, mlog: Any = None,
-                 node_name: str = ""):
-        self.qqbot = qqbot
+    def __init__(
+        self,
+        db: Database,
+        incidents: IncidentService,
+        notifier: Notifier,
+        *,
+        aibot_manager: Any = None,
+        channel_store: Any = None,
+        mlog: Any = None,
+        admin_wecom_users: list[str] | tuple[str, ...] = (),
+    ):
+        self.db = db
+        self.incidents = incidents
+        self.notifier = notifier
         self.aibot = aibot_manager
         self.channel_store = channel_store
         self.mlog = mlog
-        self.node_name = node_name or socket.gethostname()
+        self.admin_wecom_users = frozenset(
+            u.strip() for u in admin_wecom_users if isinstance(u, str) and u.strip()
+        ) if isinstance(admin_wecom_users, (list, tuple)) else frozenset()
+
+    # ---- 命令分发（唯一只读查询）----
+
+    def _is_channel_admin(self, actor_type: str, actor_id: str, channel_id: str = "") -> bool:
+        if not actor_id or actor_type != "wecom_user":
+            return False
+        if actor_id in self.admin_wecom_users:
+            return True
+        store = getattr(self, "channel_store", None)
+        return bool(store and channel_id and store.is_aibot_admin(channel_id, actor_id))
+
+    async def dispatch(self, text: str, *, user_id: str, group_id: str = "",
+                       actor_type: str = "wecom_user", channel: str = "wecom_aibot",
+                       channel_id: str = "") -> str:
+        entry = parse_entry(text)
+        if entry.kind == "empty":
+            return ""
+        if entry.kind == "unknown":
+            return error_reply(entry.error, entry.error_hint)
+        cmd = entry.slash_cmd
+        if cmd not in ALERT_CMDS:
+            return USAGE
+        if not self._is_channel_admin(actor_type, user_id, channel_id):
+            return ERR_TARGET_UNAVAILABLE
+        try:
+            return self._alert_text()
+        except Exception as e:
+            log.exception("command failed")
+            return f"错误: {e}"
+
+    def _alert_text(self) -> str:
+        """查询正在告警的事务（当前未恢复事件）。"""
+        rows = self.incidents.list_incidents(status="open", limit=20)
+        if not rows:
+            return "当前没有正在告警的事务"
+        lines = ["正在告警的事务:"]
+        for r in rows:
+            flag = "需人工 " if r.get("need_human") else ""
+            lines.append(
+                f"{flag}{r['id']} [{_zstage(r['stage'])}/{_zstatus(r['status'])}] {str(r.get('title') or '')[:50]}"
+            )
+        return "\n".join(lines)
+
+    # ---- 频道适配 ----
 
     def _discover(self, channel_id: str, body: dict) -> None:
         if not self.channel_store:
@@ -134,7 +250,6 @@ class WeComBot:
             return
 
         log.info("wecom msg content=%r", content[:80])
-        # 统一入口解析
         entry = parse_entry(content)
         log.info("wecom msg entry kind=%s", entry.kind)
         if entry.kind == "empty":
@@ -158,46 +273,14 @@ class WeComBot:
             return
 
         try:
-            if entry.kind == "watch_ping":
-                reply = (
-                    f"AYANA-WATCH-PONG {entry.request_id} "
-                    f"ts={int(time.time())} node={self.node_name}"
-                )
-            elif entry.kind == "urgent":
-                rid = uuid.uuid4().hex[:12]
-                extra = entry.nl_text or "（无补充说明）"
-                reply = (
-                    f"[紧急呼叫] 已收到\n"
-                    f"请求ID: {rid}\n"
-                    f"内容: {extra}\n"
-                    f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-            elif entry.kind == "settings":
-                reply = (
-                    "可用触发词（不必 @）：\n"
-                    "· 紧急呼叫 [说明]\n"
-                    "· 设置\n"
-                    "· AYANA-WATCH-PING <request_id>\n"
-                    "可使用 @Ayana /help 查看当前查询命令。"
-                )
-            elif entry.kind == "slash":
-                reply = await self.qqbot.dispatch(
+            if entry.kind == "slash":
+                reply = await self.dispatch(
                     entry.text,
                     user_id=user_id,
                     group_id=group_id,
                     actor_type="wecom_user",
                     channel="wecom_aibot",
                     channel_id=channel_id,
-                )
-            elif entry.kind == "controlled":
-                reply = await self.qqbot._handle_controlled(
-                    entry, user_id=user_id, group_id=group_id, log_id=log_id,
-                    actor_type="wecom_user", channel="wecom_aibot", channel_id=channel_id,
-                )
-            elif entry.kind == "nl":
-                reply = await self.qqbot._handle_nl(
-                    entry, user_id=user_id, group_id=group_id, log_id=log_id,
-                    actor_type="wecom_user", channel_id=channel_id,
                 )
             else:
                 reply = ""

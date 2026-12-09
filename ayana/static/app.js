@@ -505,8 +505,7 @@ function currentTabFromHash() {
   const h = (location.hash || "").replace(/^#/, "");
   const assetM = h.match(/^assets\/(.+)$/);
   if (assetM) return { tab: "overview", focus: assetM[1], assetView: true };
-  const m = h.match(/^(overview|incidents|external|monitor|checks|promconfig|messages|connections|notify|audit|settings)(?:\/(.+))?$/);
-  if (m && m[1] === "incidents" && m[2] === "ext") return {tab:"external", focus:"", assetView:false};
+  const m = h.match(/^(overview|incidents|monitor|checks|promconfig|messages|connections|notify|audit|settings)(?:\/(.+))?$/);
   return m ? { tab: m[1], focus: m[2] || "", assetView: false } : { tab: "overview", focus: "", assetView: false };
 }
 
@@ -521,15 +520,14 @@ function setTabHash(tab, focus, assetView) {
 }
 
 function activateTab(tab, focus, assetView) {
-  if (tab === "incidents" && focus === "ext") { tab = "external"; focus = ""; }
   if (tab === "notify" && focus === "channels") {
     focus = "messages";
     queueMicrotask(() => { if (typeof openSettings === "function") openSettings("notifications"); });
   }
-  // 旧 hash 兼容：promconfig → 资源-Prometheus，messages → 通知-消息记录，checks/connections → 资源
+  // 旧 hash 兼容：promconfig → 资源-资源状态，messages → 通知-消息记录，checks/connections → 资源
   if (tab === "promconfig") {
     tab = "monitor";
-    queueMicrotask(() => setMonitorSub("prom"));
+    queueMicrotask(() => setMonitorSub("metrics"));
   } else if (tab === "messages") {
     tab = "notify";
     queueMicrotask(() => setNotifySub("messages"));
@@ -540,7 +538,7 @@ function activateTab(tab, focus, assetView) {
     tab = "monitor";
     queueMicrotask(() => setMonitorSub("hosts"));
   }
-  const valid = ["overview", "incidents", "external", "monitor", "notify", "audit", "settings"];
+  const valid = ["overview", "incidents", "monitor", "notify", "audit", "settings"];
   if (!valid.includes(tab)) tab = "overview";
   if (tab === "settings" && state.tab !== "settings" && typeof settingsState !== "undefined") {
     settingsState.returnTab = state.tab;
@@ -555,7 +553,7 @@ function activateTab(tab, focus, assetView) {
   const panel = $("tab-" + tab);
   if (panel) panel.classList.remove("hidden");
   const crumbNames = {
-    overview: "系统总览", incidents: "事件", external: "外部任务", monitor: "资源",
+    overview: "系统总览", incidents: "事件", monitor: "资源",
     notify: "通知", audit: "审计", settings: "设置",
   };
   const crumb = $("page-crumb");
@@ -572,7 +570,7 @@ function setMonitorSub(sub) {
   document.querySelectorAll("#monitor-subnav .subtab").forEach((b) => {
     b.classList.toggle("active", b.dataset.sub === sub);
   });
-  ["metrics", "hosts", "prom"].forEach((k) => {
+  ["metrics", "hosts"].forEach((k) => {
     const el = document.getElementById("monitor-sub-" + k);
     if (el) el.classList.toggle("hidden", k !== sub);
   });
@@ -597,16 +595,13 @@ function setNotifySub(sub) {
 }
 
 function setIncidentsSub(sub) {
-  if (sub === "ext") { activateTab("external", ""); return; }
   if (!sub) return;
   state.incidentsSub = sub;
   document.querySelectorAll("#incidents-subnav .subtab").forEach((b) => {
     b.classList.toggle("active", b.dataset.sub === sub);
   });
-  ["list", "ext"].forEach((k) => {
-    const el = document.getElementById("incidents-sub-" + k);
-    if (el) el.classList.toggle("hidden", k !== sub);
-  });
+  const el = document.getElementById("incidents-sub-" + sub);
+  if (el) el.classList.remove("hidden");
 }
 
 document.addEventListener("click", (e) => {
@@ -617,15 +612,10 @@ document.addEventListener("click", (e) => {
   if (nav.id === "monitor-subnav") setMonitorSub(t.dataset.sub);
   else if (nav.id === "incidents-subnav") {
     setIncidentsSub(t.dataset.sub);
-    if (t.dataset.sub === "ext") {
-      if (typeof initExtFormDom === "function") initExtFormDom();
-      renderExtTransactions();
-    }
     return;
   }
   else setNotifySub(t.dataset.sub);
   if (nav.id === "notify-subnav" && t.dataset.sub === "nodewatch") renderNodeWatch();
-  if (nav.id === "monitor-subnav" && t.dataset.sub === "prom") renderPromConfig();
   if (nav.id === "monitor-subnav" && t.dataset.sub === "hosts") renderConnections();
   if (nav.id === "monitor-subnav" && ["metrics", "onboard"].includes(t.dataset.sub)) renderMonitor();
   if (nav.id === "notify-subnav" && t.dataset.sub === "messages") renderMessages();
@@ -749,10 +739,8 @@ async function refreshTab() {
   if (state.tab === "overview") await renderOverview();
   if (state.tab === "assets") await renderAssets();
   if (state.tab === "incidents") await renderIncidents();
-  if (state.tab === "external") { initExtFormDom(); await renderExtTransactions(); }
   if (state.tab === "monitor") {
-    if (state.monitorSub === "prom") await renderPromConfig();
-    else if (state.monitorSub === "hosts") await renderConnections();
+    if (state.monitorSub === "hosts") await renderConnections();
     else await renderMonitor();
   }
   if (state.tab === "notify") {
@@ -3106,299 +3094,6 @@ on("msg-q", "keydown", (e) => {
   }
 });
 
-/* ---- Prometheus 配置管理 ---- */
-const pcState = { overview: null, config: null, targets: null, rules: null };
-
-function pcBadge(text, cls) {
-  return el("span", { class: "badge " + (cls || "dim"), text: String(text || "") });
-}
-
-function pcSetStatus(msg, cls) {
-  const n = $("promconfig-status");
-  if (!n) return;
-  n.textContent = msg || "";
-  n.className = "muted small" + (cls ? " " + cls : "");
-}
-
-async function renderPromConfig() {
-  pcSetStatus("加载中…");
-  const [ov, cfg, tg, rules] = await Promise.all([
-    api("/api/promconfig/overview").catch((e) => ({ ok: false, error: String(e) })),
-    api("/api/promconfig/config").catch((e) => ({ ok: false, error: String(e) })),
-    api("/api/promconfig/targets").catch((e) => ({ ok: false, error: String(e) })),
-    api("/api/promconfig/rules").catch((e) => ({ ok: false, error: String(e) })),
-  ]);
-  pcState.overview = ov;
-  pcState.config = cfg;
-  pcState.targets = tg;
-  pcState.rules = rules;
-
-  const raw = $("promconfig-raw");
-  if (raw) raw.textContent = (cfg && cfg.raw) || (cfg && cfg.error ? String(cfg.error) : "（无配置）");
-
-  renderPcTargets();
-  renderPcRules();
-  const live = (ov && ov.live) || {};
-  const msg = ov && ov.ok
-    ? `目标 ${live.targets_total || 0} · 正常 ${live.targets_up || 0}` + (live.targets_down ? ` · 异常 ${live.targets_down}` : "")
-    : "加载失败";
-  pcSetStatus(msg, ov && ov.ok ? "" : "error");
-}
-
-function pcAddr(x) {
-  if (x == null) return "-";
-  if (typeof x === "string") return x;
-  if (typeof x === "object") {
-    if (x.address) return pcAddr(x.address);
-    // YAML 误解析成 map 的 host:port / url：拼回可读形式
-    const keys = Object.keys(x);
-    if (keys.length === 1) {
-      const k = keys[0];
-      const v = x[k];
-      if (/^https?$/.test(k) && typeof v === "string") return k + ":" + v;
-      return k + ":" + v;
-    }
-    return keys.map((k) => k + "=" + x[k]).join(",");
-  }
-  return String(x);
-}
-
-function pcShortErr(s) {
-  if (!s) return "";
-  return ellipsize(String(s).replace(/^Get\s+"/, "").replace(/":.*/, ""), 48);
-}
-
-function renderPcTargets() {
-  const box = $("promconfig-targets");
-  if (!box) return;
-  box.innerHTML = "";
-  const t = pcState.targets;
-  if (!t || !t.ok) {
-    box.appendChild(el("p", { class: "error", text: "加载失败: " + ((t && t.error) || "") }));
-    return;
-  }
-  const liveKey = new Map();
-  (t.live_targets || []).forEach((lt) => {
-    const addr =
-      (lt.labels && (lt.labels.instance || lt.labels.address)) ||
-      (lt.scrapeUrl || "").replace(/^https?:\/\//, "").replace(/\/metrics$/, "");
-    liveKey.set(pcAddr(addr), lt);
-  });
-  const rows = [];
-  (t.file_sd_targets || []).forEach((row) => rows.push({ ...row, managed: true, via: "托管" }));
-  (t.config_targets || []).forEach((row) => {
-    if (row.via === "file_sd_configs") return;
-    rows.push({ ...row, managed: false, via: row.job || "配置" });
-  });
-  if (!rows.length) {
-    box.appendChild(el("p", { class: "muted small", text: "暂无目标。填地址点「添加」。" }));
-    return;
-  }
-  rows.forEach((row) => {
-    const addr = pcAddr(row.address);
-    const lt = liveKey.get(addr);
-    const up = lt && lt.health === "up";
-    const name = (row.labels && (row.labels.name || row.labels.asset || row.labels.service)) || row.via || "";
-    const line = el("div", {
-      style: "display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06)",
-    }, [
-      el("span", { class: "badge " + (up ? "ok" : lt ? "bad" : "dim"), text: up ? "正常" : lt ? "异常" : "—" }),
-      el("strong", { class: "small", text: addr }),
-      el("span", { class: "muted small", text: name }),
-      el("span", { class: "muted small", style: "margin-left:auto", text: lt ? pcShortErr(lt.lastError) : "" }),
-    ]);
-    if (row.managed) {
-      line.appendChild(el("button", {
-        class: "btn ghost small",
-        text: "移除",
-        onclick: async () => {
-          if (!confirm("移除 " + addr + "？")) return;
-          const r = await api("/api/promconfig/targets/delete", {
-            method: "POST",
-            body: JSON.stringify({ address: addr, file: row.file }),
-          });
-          if (!r.ok) alert("失败: " + (r.error || r.detail || ""));
-          renderPromConfig();
-        },
-      }));
-    } else {
-      line.appendChild(el("span", { class: "muted small", text: "配置内" }));
-    }
-    box.appendChild(line);
-  });
-}
-
-function renderPcRules() {
-  const box = $("promconfig-rules");
-  const tplBox = $("promconfig-templates");
-  if (!box || !tplBox) return;
-  box.innerHTML = "";
-  tplBox.innerHTML = "";
-  const r = pcState.rules;
-  if (!r || !r.ok) {
-    box.appendChild(el("p", { class: "error", text: "加载失败: " + ((r && r.error) || "") }));
-    return;
-  }
-  // 模板：一行一条，开关 + 阈值
-  const thrHint = {
-    cpu_high: "80",
-    mem_high: "85",
-    disk_high: "85",
-    load_high: "2",
-    host_down: "",
-  };
-  (r.templates || []).forEach((tp) => {
-    const needThr = tp.id !== "host_down";
-    const thr = el("input", {
-      placeholder: thrHint[tp.id] || "阈值",
-      style: "width:72px",
-      title: needThr ? "不填用默认" : "无需阈值",
-    });
-    if (!needThr) thr.classList.add("hidden");
-    const on = el("button", {
-      class: "btn primary small",
-      text: "启用",
-      onclick: async () => {
-        const body = { template_id: tp.id, enabled: true };
-        if (needThr && thr.value) body.threshold = Number(thr.value);
-        const res = await api("/api/promconfig/rules/template", { method: "POST", body: JSON.stringify(body) });
-        if (!res.ok) alert("失败: " + (res.error || res.detail || ""));
-        renderPromConfig();
-      },
-    });
-    const off = el("button", {
-      class: "btn ghost small",
-      text: "停用",
-      onclick: async () => {
-        await api("/api/promconfig/rules/template", {
-          method: "POST",
-          body: JSON.stringify({ template_id: tp.id, enabled: false }),
-        });
-        renderPromConfig();
-      },
-    });
-    tplBox.appendChild(el("div", {
-      style: "display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06)",
-    }, [
-      el("div", { style: "min-width:140px" }, [
-        el("strong", { class: "small", text: tp.name }),
-      ]),
-      el("span", { class: "muted small", style: "flex:1", text: tp.description }),
-      el("span", {
-        class: "badge " + (tp.default_severity === "critical" ? "bad" : "dim"),
-        text: tp.default_severity,
-      }),
-      thr,
-      on,
-      off,
-    ]));
-  });
-
-  // 已启用规则（折叠里）：中文化常见名
-  const zhName = {
-    NodeHostDown: "主机离线",
-    NodeCpuHigh: "CPU 过高",
-    NodeMemoryHigh: "内存过高",
-    NodeDiskHigh: "磁盘过高",
-    NodeLoadHigh: "负载过高",
-    TargetDown: "探测失败",
-    PrometheusJobMissing: "采集丢失",
-    PrometheusNotConnectedToAlertmanager: "未连 Alertmanager",
-    DiskUsageHigh: "磁盘过高",
-    MemoryLow: "内存不足",
-  };
-  let n = 0;
-  (r.files || []).forEach((f) => {
-    (f.groups || []).forEach((g) => {
-      (g.rules || []).forEach((rule) => {
-        n++;
-        const sev = (rule.labels && rule.labels.severity) || "";
-        const label = zhName[rule.alert] || rule.alert || rule.record || "-";
-        const line = el("div", {
-          style: "display:flex;align-items:center;gap:10px;padding:8px 0",
-        }, [
-          pcBadge(sev || "on", sev === "critical" ? "bad" : sev === "warning" ? "warn" : "ok"),
-          el("strong", { class: "small", text: label }),
-          el("span", { class: "muted small", text: rule.alert || "" }),
-          el("span", { class: "muted small", style: "margin-left:auto", text: rule.for ? "持续 " + rule.for : "" }),
-        ]);
-        if (f.managed_by && rule.simple_editable) {
-          line.appendChild(el("button", {
-            class: "btn ghost small",
-            text: "停用",
-            onclick: async () => {
-              await api("/api/promconfig/rules/update", {
-                method: "POST",
-                body: JSON.stringify({ file_path: f.path, alert: rule.alert, enabled: false }),
-              });
-              renderPromConfig();
-            },
-          }));
-        }
-        box.appendChild(line);
-      });
-    });
-  });
-  const cnt = $("pc-rules-count");
-  if (cnt) cnt.textContent = String(n);
-}
-
-on("promconfig-refresh", "click", () => renderPromConfig());
-on("promconfig-validate", "click", async () => {
-  if (!confirm("执行 promtool 校验并热重载 Prometheus？")) return;
-  pcSetStatus("校验中…");
-  const r = await api("/api/promconfig/validate", { method: "POST", body: "{}" });
-  if (r.ok) {
-    pcSetStatus("校验通过并已热重载");
-    alert("校验通过，已热重载");
-  } else {
-    pcSetStatus("校验/重载失败", "error");
-    alert("失败: " + (r.error || "") + " " + JSON.stringify(r.detail || r));
-  }
-  renderPromConfig();
-});
-on("promconfig-rollback", "click", async () => {
-  const path = prompt("要回滚的配置路径（如 prometheus.yml / file_sd/ayana-nodes.json / rules/ayana-node-alerts.yml）");
-  if (!path) return;
-  const r = await api("/api/promconfig/rollback", {
-    method: "POST",
-    body: JSON.stringify({ path }),
-  });
-  if (!r.ok) alert("回滚失败: " + (r.error || r.detail || ""));
-  else alert("已回滚 " + path);
-  renderPromConfig();
-});
-on("pc-target-probe", "change", () => {
-  const checked = (($("pc-target-probe") || {}).checked) || false;
-  const fields = $("pc-probe-fields");
-  if (fields) fields.hidden = !checked;
-  const addr = $("pc-target-addr");
-  if (addr) addr.placeholder = checked ? "探测地址，如 https://www.example.com" : "地址，如 10.0.0.5:9100";
-});
-on("pc-target-add", "click", async () => {
-  const address = ($("pc-target-addr") || {}).value || "";
-  const asset = ($("pc-target-asset") || {}).value || "";
-  const labels = {};
-  if (asset) labels.asset = asset;
-  const body = { address, labels };
-  const asProbe = (($("pc-target-probe") || {}).checked) || false;
-  if (asProbe) {
-    const probe = { exporter: (($("pc-target-exporter") || {}).value || "").trim() };
-    const module = (($("pc-target-module") || {}).value || "").trim();
-    const jobName = (($("pc-target-job") || {}).value || "").trim();
-    if (module) probe.module = module;
-    if (jobName) probe.job_name = jobName;
-    body.probe = probe;
-  }
-  const r = await api("/api/promconfig/targets", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) alert("添加失败: " + (r.error || r.detail || ""));
-  const a = $("pc-target-addr");
-  if (a) a.value = "";
-  renderPromConfig();
-});
 /* ---- 业务检查 ---- */
 function checkHostLabel(assetId) {
   return ((state.assets || []).find((asset) => asset.id === assetId) || {}).display_name || "已登记主机";
@@ -3411,42 +3106,10 @@ async function refreshResourceAfterCheck(assetId, showResources = false) {
   }
   if (state.tab === "monitor" && state.monitorSub === "metrics") return renderMonitor();
 }
-// Prometheus 来源的检查是采集结果的投影，没有独立配置记录。删除按钮的作用是
-// 移除产生它的采集任务，所以必须拿到 series 的 job 标签才能定位。
+// Prometheus 来源的检查是采集结果的投影，没有独立配置记录。
+// 采集任务管理已随 Prometheus 配置管理移除，这里不再提供删除动作。
 function promCheckActions(item) {
-  const labels = item.labels || {};
-  const job = String(labels.job || "").trim();
-  const instance = String(labels.instance || "").trim();
-  if (item.required) {
-    return el("span", { class: "muted small", text: "规则可在高级入口配置" });
-  }
-  if (!job) {
-    return el("span", { class: "muted small", text: "无法定位来源配置" });
-  }
-  const failed = (res) => showModal("操作未完成", [
-    el("p", { text: humanFormError(res, "未能删除该采集任务，请检查 Prometheus 配置后重试。") }),
-  ]);
-  return el("button", {
-    type: "button", class: "btn ghost small", text: "删除",
-    onclick: () => showModal("删除采集任务", [
-      el("p", { text: `确认删除采集任务「${job}」？` }),
-      el("p", {
-        class: "muted small",
-        text: `该任务的采集目标${instance ? `（${instance}）` : ""}与相关业务检查会一起消失，Prometheus 配置会按事务校验并重载，失败自动还原。`,
-      }),
-      el("button", {
-        type: "button", class: "btn danger", text: "确认删除",
-        onclick: async () => {
-          const res = await api("/api/promconfig/jobs/delete", {
-            method: "POST", body: JSON.stringify({ job_name: job }),
-          });
-          if (!res.ok) return failed(res);
-          $("modal").classList.add("hidden");
-          return refreshResourceAfterCheck(item.asset_id);
-        },
-      }),
-    ]),
-  });
+  return el("span", { class: "muted small", text: "" });
 }
 
 function humanFormError(res, fallback) {
@@ -3670,339 +3333,6 @@ on("nw-apply", "click", async () => {
     nwErr(String(e.message || e));
   }
 });
-
-/* ---- 外部事务 ---- */
-const extState = { txs: [], editingId: "" };
-
-function extStatusBadge(s) {
-  const map = {
-    success: "ok", running: "warn", failure: "bad", timeout: "bad", unknown: "muted",
-  };
-  const labels = {success:"成功", running:"执行中", failure:"失败", timeout:"超时", unknown:"结果未知"};
-  return el("span", { class: "badge " + (map[s] || "muted"), text: labels[s] || "暂无执行" });
-}
-
-async function renderExtTransactions() {
-  const root = $("ext-tx-list");
-  const formCard = $("ext-tx-form-card");
-  const detailCard = $("ext-tx-detail-card");
-  if (!root) return;
-  if (formCard) formCard.classList.add("hidden");
-  if (detailCard) detailCard.classList.add("hidden");
-  root.innerHTML = "";
-  const res = await api("/api/ext/transactions");
-  if (!res.ok) {
-    root.appendChild(el("div", { class: "card muted", text: res.error || "加载失败" }));
-    return;
-  }
-  extState.txs = res.transactions || [];
-  if (!extState.txs.length) {
-    root.appendChild(el("div", { class: "card muted", text: "尚无外部任务。点击「接入任务」接入备份、证书等外部任务。" }));
-    return;
-  }
-  const table = el("table", { class: "table", style: "width:100%;font-size:13px" });
-  table.appendChild(el("thead", {}, [el("tr", {}, [
-    el("th", { text: "任务" }), el("th", { text: "上报状态" }),
-    el("th", { text: "最近执行" }), el("th", { text: "最后上报" }),
-    el("th", { text: "最后成功" }), el("th", { text: "关联事件" }),
-    el("th", { text: "操作" }),
-  ])]));
-  const tb = el("tbody");
-  extState.txs.forEach((tx) => {
-    const alerts = [];
-    if (tx.alert_on_failure) alerts.push("失败");
-    if (tx.alert_on_timeout) alerts.push("超时");
-    if (tx.alert_on_missing) alerts.push("漏跑");
-    if (tx.alert_on_recovery) alerts.push("恢复");
-    if (tx.alert_on_collector) alerts.push("采集");
-    const tr = el("tr", {}, [
-      el("td", { text: tx.name + (tx.enabled ? "" : "（已禁用）") }),
-      el("td", {}, [badge((tx.reporting || {}).label || "状态待确认", (tx.reporting || {}).state || "dim")]),
-      el("td", {}, [extStatusBadge(tx.last_status)]),
-      el("td", { text: tx.last_report_at ? fmtTime(tx.last_report_at) : "—" }),
-      el("td", { text: tx.last_success_at ? fmtTime(tx.last_success_at) : "—" }),
-      el("td", {}, tx.open_incident_id ? [el("button", {class:"btn small", text:"查看事件", onclick:()=>openIncidentDetail(tx.open_incident_id)})] : [el("span", {text:"无"})]),
-      el("td", {}, [el("button", {
-        class: "btn small", text: "详情",
-        onclick: () => openExtDetail(tx.id),
-      })]),
-    ]);
-    tb.appendChild(tr);
-  });
-  table.appendChild(tb);
-  root.appendChild(table);
-}
-
-function extFillForm(tx) {
-  const set = (id, v) => { const n = $(id); if (n) n.value = v == null ? "" : String(v); };
-  set("ext-f-key", tx.event_key || "");
-  set("ext-f-name", tx.name || "");
-  set("ext-f-desc", tx.description || "");
-  set("ext-f-source", tx.source_label || "");
-  set("ext-f-asset", tx.asset_id || "");
-  set("ext-f-watch", tx.watch_mode || "off");
-  set("ext-f-grace", tx.grace_sec != null ? tx.grace_sec : 300);
-  set("ext-f-interval", tx.expect_interval_sec || 0);
-  set("ext-f-timeout", tx.timeout_sec || 0);
-  set("ext-f-delay", tx.resolve_delay_sec != null ? tx.resolve_delay_sec : 0);
-  const sched = tx.schedule || {};
-  set("ext-f-cron", sched.kind === "cron" ? sched.expr : (sched.expr || ""));
-  set("ext-f-tz", sched.kind === "cron" ? (sched.tz || "UTC") : "UTC");
-  const chk = (id, v) => { const n = $(id); if (n) n.checked = !!v; };
-  chk("ext-f-alert-fail", tx.alert_on_failure !== false);
-  chk("ext-f-alert-rec", tx.alert_on_recovery !== false);
-  chk("ext-f-alert-to", tx.alert_on_timeout !== false);
-  chk("ext-f-alert-miss", tx.alert_on_missing !== false);
-  chk("ext-f-alert-col", tx.alert_on_collector !== false);
-}
-
-function extReadForm() {
-  const get = (id) => { const n = $(id); return n ? n.value.trim() : ""; };
-  const num = (id, d) => { const v = get(id); return v === "" ? d : Number(v); };
-  const chk = (id) => { const n = $(id); return n ? !!n.checked : true; };
-  const cron = get("ext-f-cron");
-  const body = {
-    event_key: get("ext-f-key"),
-    name: get("ext-f-name"),
-    description: get("ext-f-desc"),
-    source_label: get("ext-f-source"),
-    asset_id: get("ext-f-asset"),
-    watch_mode: get("ext-f-watch") || "off",
-    grace_sec: num("ext-f-grace", 300),
-    expect_interval_sec: num("ext-f-interval", 0),
-    timeout_sec: num("ext-f-timeout", 0),
-    resolve_delay_sec: num("ext-f-delay", 0),
-    alert_on_failure: chk("ext-f-alert-fail"),
-    alert_on_recovery: chk("ext-f-alert-rec"),
-    alert_on_timeout: chk("ext-f-alert-to"),
-    alert_on_missing: chk("ext-f-alert-miss"),
-    alert_on_collector: chk("ext-f-alert-col"),
-  };
-  if (cron) {
-    body.schedule = { kind: "cron", expr: cron, tz: get("ext-f-tz") || "UTC" };
-  }
-  return body;
-}
-
-function showExtForm(tx) {
-  const card = $("ext-tx-form-card");
-  const list = $("ext-tx-list");
-  const detail = $("ext-tx-detail-card");
-  if (list) list.classList.add("hidden");
-  if (detail) detail.classList.add("hidden");
-  if (!card) return;
-  card.classList.remove("hidden");
-  const title = $("ext-tx-form-title");
-  if (title) title.textContent = tx && tx.id ? "编辑外部任务" : "接入外部任务";
-  extState.editingId = (tx && tx.id) || "";
-  extFillForm(tx || {});
-  const err = $("ext-tx-form-err");
-  if (err) err.textContent = "";
-}
-
-async function openExtDetail(tid) {
-  const card = $("ext-tx-detail-card");
-  const list = $("ext-tx-list");
-  const form = $("ext-tx-form-card");
-  if (list) list.classList.add("hidden");
-  if (form) form.classList.add("hidden");
-  if (!card) return;
-  card.classList.remove("hidden");
-  const box = $("ext-tx-detail");
-  if (!box) return;
-  box.innerHTML = "";
-  const res = await api("/api/ext/transactions");
-  const tx = (res.transactions || []).find((x) => x.id === tid);
-  if (!tx) {
-    box.appendChild(el("div", { class: "muted", text: "未找到事务" }));
-    return;
-  }
-  box.appendChild(el("h2", { text: tx.name, style: "margin:0 0 6px" }));
-  box.appendChild(el("p", {
-    class: "muted small",
-    text: `${tx.event_key} · 来源 ${tx.source_label || "—"} · 模式 ${tx.watch_mode}`
-      + (tx.resolve_delay_sec ? ` · 恢复防抖 ${tx.resolve_delay_sec}s` : ""),
-  }));
-  box.appendChild(el("p", { class: "muted small" }, [
-    el("span", { text: "最新状态：" }),
-    extStatusBadge(tx.last_status),
-    el("span", {
-      text: `　最后上报 ${tx.last_report_at ? fmtTime(tx.last_report_at) : "—"}`
-        + `　最后成功 ${tx.last_success_at ? fmtTime(tx.last_success_at) : "—"}`
-        + `　open_incident ${tx.open_incident_id || "无"}`,
-    }),
-  ]));
-
-  // Token
-  const tokBox = el("div", { class: "card", style: "margin:12px 0;background:var(--bg2,transparent)" });
-  tokBox.appendChild(el("h3", { text: "API Token", style: "margin:0 0 8px;font-size:14px" }));
-  (tx.tokens || []).forEach((t) => {
-    tokBox.appendChild(el("div", {
-      class: "muted small",
-      text: `…${t.token_hint} · ${t.active ? "有效" : "已吊销"} · 创建 ${fmtTime(t.created_at)}`
-        + (t.last_used_at ? ` · 最近使用 ${fmtTime(t.last_used_at)}` : ""),
-    }));
-  });
-  const tokMsg = el("div", { class: "small", style: "margin:8px 0;color:var(--warn,#c90)" });
-  tokBox.appendChild(tokMsg);
-  tokBox.appendChild(el("div", { class: "row-actions" }, [
-    el("button", {
-      class: "btn small primary", text: "生成 Token",
-      onclick: async () => {
-        const r = await api(`/api/ext/transactions/${tid}/tokens`, { method: "POST", body: "{}" });
-        if (r.ok && r.token) {
-          tokMsg.textContent = "新 Token（只显示一次）：" + r.token;
-        } else {
-          tokMsg.textContent = r.error || "生成失败";
-        }
-      },
-    }),
-    el("button", {
-      class: "btn small", text: "编辑",
-      onclick: () => showExtForm(tx),
-    }),
-    el("button", {
-      class: "btn small", text: tx.enabled ? "禁用" : "启用",
-      onclick: async () => {
-        await api(`/api/ext/transactions/${tid}/enabled`, {
-          method: "POST", body: JSON.stringify({ enabled: !tx.enabled }),
-        });
-        openExtDetail(tid);
-      },
-    }),
-    el("button", {
-      class: "btn small", text: "返回列表",
-      onclick: () => renderExtTransactions(),
-    }),
-  ]));
-  box.appendChild(tokBox);
-
-  // Runs
-  const runsRes = await api(`/api/ext/transactions/${tid}/runs?limit=30`);
-  const runs = (runsRes && runsRes.runs) || [];
-  const runBox = el("div");
-  runBox.appendChild(el("h3", { text: "执行历史", style: "margin:12px 0 8px;font-size:14px" }));
-  if (!runs.length) {
-    runBox.appendChild(el("div", { class: "muted small", text: "暂无执行记录" }));
-  } else {
-    const t2 = el("table", { class: "table", style: "width:100%;font-size:12px" });
-    t2.appendChild(el("thead", {}, [el("tr", {}, [
-      el("th", { text: "run_id" }), el("th", { text: "状态" }),
-      el("th", { text: "kind" }), el("th", { text: "接收时间" }),
-      el("th", { text: "消息" }),
-    ])]));
-    const tb = el("tbody");
-    runs.forEach((r) => {
-      tb.appendChild(el("tr", {}, [
-        el("td", { text: r.run_id }),
-        el("td", {}, [extStatusBadge(r.status)]),
-        el("td", { text: r.report_kind || "run" }),
-        el("td", { text: fmtTime(r.reported_at) }),
-        el("td", { text: ellipsize(r.message || r.detail || "", 80), title: String(r.message || r.detail || "") }),
-      ]));
-    });
-    t2.appendChild(tb);
-    runBox.appendChild(t2);
-  }
-  box.appendChild(runBox);
-}
-
-function extFormHtml() {
-  return `
-    <div id="ext-tx-form-err" class="small" style="color:var(--bad,#c33);margin-bottom:8px"></div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-      <label>event_key <input id="ext-f-key" placeholder="mysqlbk.cloud_backup"></label>
-      <label>名称 <input id="ext-f-name" placeholder="云盘备份"></label>
-      <label>描述 <input id="ext-f-desc"></label>
-      <label>来源标识 <input id="ext-f-source" placeholder="backup-agent"></label>
-      <label>资产 ID（可选） <input id="ext-f-asset"></label>
-      <label>监测模式
-        <select id="ext-f-watch">
-          <option value="off">不检查漏跑</option>
-          <option value="heartbeat">心跳（周期）</option>
-          <option value="schedule">计划任务（cron）</option>
-        </select>
-      </label>
-      <label>宽限秒 <input id="ext-f-grace" type="number" value="300"></label>
-      <label>心跳周期秒 <input id="ext-f-interval" type="number" value="0"></label>
-      <label>执行超时秒 <input id="ext-f-timeout" type="number" value="0"></label>
-      <label>恢复防抖秒 <input id="ext-f-delay" type="number" value="0"></label>
-      <label>cron 表达式（五段） <input id="ext-f-cron" placeholder="0 0 * * 1"></label>
-      <label>时区 <input id="ext-f-tz" value="UTC"></label>
-    </div>
-    <div style="margin:12px 0;display:flex;gap:16px;flex-wrap:wrap">
-      <label><input type="checkbox" id="ext-f-alert-fail" checked> 失败告警</label>
-      <label><input type="checkbox" id="ext-f-alert-rec" checked> 恢复通知</label>
-      <label><input type="checkbox" id="ext-f-alert-to" checked> 超时告警</label>
-      <label><input type="checkbox" id="ext-f-alert-miss" checked> 漏跑告警</label>
-      <label><input type="checkbox" id="ext-f-alert-col" checked> 采集异常告警</label>
-    </div>
-    <div class="row-actions">
-      <button class="btn primary" id="ext-tx-save" type="button">保存</button>
-      <button class="btn" id="ext-tx-cancel" type="button">取消</button>
-    </div>`;
-}
-
-function initExtFormDom() {
-  const form = $("ext-tx-form");
-  if (!form || form.dataset.initialized) return;
-  form.dataset.initialized = "1";
-  form.innerHTML = extFormHtml();
-  on("ext-tx-create-btn", "click", () => showExtForm(null));
-  on("ext-tx-refresh", "click", () => renderExtTransactions());
-  on("ext-tx-back", "click", () => renderExtTransactions());
-  on("ext-tx-cancel", "click", () => renderExtTransactions());
-  on("ext-tx-save", "click", async () => {
-    const err = $("ext-tx-form-err");
-    const body = extReadForm();
-    if (!body.event_key || !body.name) {
-      if (err) err.textContent = "event_key 与名称必填";
-      return;
-    }
-    let res;
-    if (extState.editingId) {
-      res = await api(`/api/ext/transactions/${extState.editingId}/update`, {
-        method: "POST", body: JSON.stringify(body),
-      });
-    } else {
-      res = await api("/api/ext/transactions", {
-        method: "POST", body: JSON.stringify(body),
-      });
-    }
-    if (!res.ok) {
-      if (err) err.textContent = (res.error || "保存失败") + (res.detail ? "：" + res.detail : "");
-      return;
-    }
-    await renderExtTransactions();
-    if (res.transaction && res.transaction.id) openExtDetail(res.transaction.id);
-  });
-  // API 示例
-  const sample = $("ext-api-sample");
-  if (sample) {
-    sample.textContent = [
-      "# 在事务详情中生成 Token 后：",
-      "curl -X POST http://<ayana-host>:6200/api/ext/report \\",
-      "  -H 'Authorization: Bearer ext_<token>' \\",
-      "  -H 'Content-Type: application/json' \\",
-      "  -d '{",
-      "    \"event_key\": \"mysqlbk.cloud_backup\",",
-      "    \"status\": \"failure\",",
-      "    \"severity\": \"warning\",",
-      "    \"message\": \"阿里云盘备份失败\",",
-      "    \"detail\": \"RefreshTokenExpired\",",
-      "    \"run_id\": \"backup-20261019-0000\",",
-      "    \"timestamp\": \"2026-10-19T00:00:00+08:00\"",
-      "  }'",
-      "",
-      "# status: running|success|failure|timeout|unknown",
-      "# report_kind: run（默认业务）| collector（采集异常，不记业务失败）",
-      "# 计划任务漏跑用 schedule=cron 五段表达式；心跳用 expect_interval_sec",
-    ].join("\n");
-  }
-}
-
-// 表单 DOM 在加载时注入一次
-initExtFormDom();
 
 /* ---- init ---- */
 boot();

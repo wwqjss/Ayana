@@ -380,25 +380,10 @@ async function settingsNotifications(context) {
 }
 
 async function settingsAbout(context) {
-  const reply = await api("/api/settings/about"); if (!context.active()) return;
-  if (!reply?.ok) throw new Error("about_unavailable");
   context.root.innerHTML = "";
   const card = settingsCard("Ayana", "事件驱动的运维工作台" );
-  [["Ayana 版本", reply.ayana_version]].forEach(([label, value]) => card.appendChild(el("div", { class: "settings-row" }, [el("span", { text: label }), el("strong", { text: value || "未知" })])));
-  const project = reply.project_url === "https://github.com/wwqjss/Ayana" ? reply.project_url : "https://github.com/wwqjss/Ayana";
-  card.appendChild(el("div", { class: "settings-row" }, [el("span", { text: "项目地址" }), el("a", { href: project, target: "_blank", rel: "noopener noreferrer", text: "GitHub · Ayana ↗" })]));
-  const status = el("p", { id: "settings-update-result", class: "settings-description", "aria-live": "polite", text: "检查更新会查询项目发布版本。" }); card.appendChild(status);
+  card.appendChild(el("div", { class: "settings-row" }, [el("span", { text: "项目地址" }), el("a", { href: "https://github.com/wwqjss/Ayana", target: "_blank", rel: "noopener noreferrer", text: "GitHub · Ayana ↗" })]));
   context.root.appendChild(card);
-  if (state.user?.is_admin) context.button("检查更新", async () => {
-    context.setBusy(true); status.textContent = "正在检查更新…";
-    try {
-      const checked = await api("/api/settings/updates/check", { method: "POST", body: "{}" }); if (!context.active()) return;
-      status.textContent = checked?.message || (checked?.ok ? checked.update_available ? "发现新版本。" : "检查完成。" : "暂时无法检查更新，请稍后重试。");
-      const release = checked?.release_url || checked?.url;
-      if (checked?.ok && typeof release === "string" && release.startsWith("https://github.com/wwqjss/Ayana/releases/")) card.appendChild(el("a", { href: release, target: "_blank", rel: "noopener noreferrer", text: "查看更新说明 ↗" }));
-    } finally { context.setBusy(false); }
-  });
-
 }
 
 function settingsNotificationSaving(value) {

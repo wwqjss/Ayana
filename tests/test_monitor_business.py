@@ -244,7 +244,7 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
             host_overview=AsyncMock(side_effect=lambda identifier: {"asset_id": identifier, "state": "no_data" if identifier == "control" else "ok", "error": "", "metrics": {}}),
             host_history=AsyncMock(side_effect=lambda identifier, range_key: {"asset_id": identifier, "state": "no_data" if identifier == "control" else "ok", "error": "", "metrics": {}}),
         )
-        self.app = WebApp(self.db, None, self.policy, self.incidents, self.prom,
+        self.app = WebApp(self.db, None, self.incidents, self.prom,
                           static_dir=Path(self.tmp.name), host_monitor=self.monitor)
         self.app._require_auth = Mock(return_value=self.session)
         self.app._visible_asset_ids = Mock(return_value={"control", "asset-a"})

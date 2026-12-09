@@ -93,7 +93,7 @@ class DashboardWebTests(unittest.IsolatedAsyncioTestCase):
         sample = {"metric": {}, "value": 42.5, "sample_at": self.stamp}
         self.prom = SimpleNamespace(query=AsyncMock(return_value={"result": [sample]}),
                                     query_range_raw=AsyncMock(return_value=[sample]))
-        self.app = WebApp(self.db, self.auth, None, IncidentService(self.db), self.prom,
+        self.app = WebApp(self.db, self.auth, IncidentService(self.db), self.prom,
                           static_dir=Path(self.temp.name), host_monitor=HostMonitor(self.prom))
         self.client = TestClient(TestServer(self.app.build()))
         self.addAsyncCleanup(self.client.close)

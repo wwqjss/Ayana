@@ -104,20 +104,6 @@ def fmt_incident_resolved(inc: dict) -> str:
             + f"\n恢复时间：{_t(ended)}" + duration)
 
 
-def fmt_escalate(inc: dict, reason: str, llm_summary: str = "") -> str:
-    """找人通知。reason 是人类可读的原因。"""
-    zh_reason = readable_reason(reason)
-    body = (
-        f"需要你处理\n"
-        f"{alert_name(inc.get('title', ''))}\n"
-        f"资产: {inc.get('asset_id', '?')} / 对象: {inc.get('object_id', '?')}\n"
-        f"原因: {zh_reason}"
-    )
-    if llm_summary:
-        body += f"\n分析: {llm_summary[:80]}"
-    return body
-
-
 def readable_reason(reason: str) -> str:
     """通知只显示可读原因，完整判据保留在事件与审计。"""
     reasons = {

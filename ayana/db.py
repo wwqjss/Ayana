@@ -511,10 +511,3 @@ class Database:
             ),
         )
         return cur.lastrowid
-
-    def snapshot_config(self, kind: str, payload: dict, created_by: str = "") -> None:
-        self.execute(
-            "INSERT INTO config_versions(kind, payload_json, created_at, created_by)"
-            " VALUES(?,?,?,?)",
-            (kind, json.dumps(payload, ensure_ascii=False), now(), created_by),
-        )

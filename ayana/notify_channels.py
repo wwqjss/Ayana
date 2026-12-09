@@ -1,6 +1,6 @@
 """通知渠道注册与发送。
 
-- 渠道：qq（NapCat）、wecom（群机器人 Webhook）、wecom_aibot（智能机器人·长连接）、webhook
+- 渠道：wecom（群机器人 Webhook）、wecom_aibot（智能机器人·长连接）
 - 凭据 AES-GCM 加密入库，API 不回显明文
 - 发送失败不拖垮其他渠道（flush 按 outbox 行独立重试）
 - **每个渠道必须有 CHANNEL_GUIDES 专属接入说明**（Web 配置页直接展示）
@@ -125,22 +125,15 @@ def _assert_safe_ws_url(url: str) -> str:
         raise ChannelError("bad_ws_url", "ws target host is not allowed")
     return u
 
-CHANNEL_KINDS = ("qq", "wecom", "wecom_aibot", "webhook")
+CHANNEL_KINDS = ("wecom", "wecom_aibot")
 
 _KIND_LABEL = {
-    "qq": "QQ (NapCat)",
     "wecom": "企业微信 · 群机器人 Webhook",
     "wecom_aibot": "企业微信 · 智能机器人长连接",
-    "webhook": "Webhook",
 }
 
 # 平台 → 可选接入方式（kind）
 PLATFORMS: list[dict[str, Any]] = [
-    {
-        "id": "qq",
-        "label": "QQ",
-        "methods": [{"kind": "qq", "label": "NapCat / OneBot 反向 WS"}],
-    },
     {
         "id": "wecom",
         "label": "企业微信",
@@ -149,38 +142,11 @@ PLATFORMS: list[dict[str, Any]] = [
             {"kind": "wecom_aibot", "label": "智能机器人 · 长连接"},
         ],
     },
-    {
-        "id": "webhook",
-        "label": "通用 Webhook",
-        "methods": [{"kind": "webhook", "label": "HTTP POST"}],
-    },
 ]
 
 # Web 配置页展示的渠道专属接入说明。
 # 新增渠道时：必须在此登记，否则 create() 拒绝。
 CHANNEL_GUIDES: dict[str, dict[str, Any]] = {
-    "qq": {
-        "title": "QQ（NapCat）接入说明",
-        "summary": "通过 NapCat 的 OneBot v11 反向 WebSocket 把告警发到 QQ 好友或群。",
-        "steps": [
-            "在服务器上安装并启动 NapCat（QQ 机器人客户端），登录接收告警的 QQ 号。",
-            "在 NapCat 中开启 OneBot v11 反向 WebSocket，指向 Ayana 的 WS 地址（默认 ws://主机:6199/ws）。",
-            "在 NapCat 的鉴权里填入 Ayana 的 onewbot_token（见 secrets.json，两端必须一致）。",
-            "确认 Ayana 日志出现「ws connected」，表示 NapCat 已连上。",
-            "在下方填写目标：私聊用 user:QQ号，群聊用 group:群号，然后保存渠道。",
-            "点击「发送测试消息」，在对应 QQ 会话中确认收到。",
-        ],
-        "notes": [
-            "目标格式必须是 user:123456 或 group:123456；填纯数字会被当作私聊。",
-            "该渠道依赖 NapCat 在线；NapCat 断线时消息会进 outbox 重试，恢复后自动补发。",
-            "不要把 onewbot_token 写进聊天记录或截图；泄露后任何人可冒充机器人发消息。",
-            "QQ 对机器人有频率限制，短时间大量发送可能被限制或掉线。",
-        ],
-        "docs": [
-            {"title": "NapCat 文档", "url": "https://napneko.github.io/"},
-            {"title": "OneBot v11 标准", "url": "https://github.com/botuniverse/onebot-11"},
-        ],
-    },
     "wecom": {
         "title": "企业微信 · 群机器人 Webhook 接入说明",
         "summary": "通过企业微信群机器人 Webhook，把告警推送到指定群。适合「只发不收」的告警通知。",
@@ -247,23 +213,6 @@ CHANNEL_GUIDES: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    "webhook": {
-        "title": "通用 Webhook 接入说明",
-        "summary": "向任意 HTTP(S) 端点 POST 告警文本，适合自建系统、其它 IM、工单等。",
-        "steps": [
-            "在接收方准备一个 HTTP(S) 接口，能够接收 POST 请求。",
-            "在 Ayana 填入该接口的完整 URL，选择 POST 或 PUT。",
-            "如接收方需要鉴权，填入 Token（将作为 Bearer 发送）或自定义请求头 JSON。",
-            "保存渠道后点击「发送测试消息」，在接收方确认收到。",
-        ],
-        "notes": [
-            "默认 JSON 体为 {\"text\": \"消息内容\"}；可用模板自定义，占位符 {body} 为消息文本。",
-            "URL、Token、含 Authorization 的请求头均属敏感凭据，加密保存且不在界面回显。",
-            "目标可达性取决于 Ayana 所在主机的出网策略与对端防火墙。",
-            "对方接口超时或返回非 2xx 会记为失败并独立重试，不影响其他渠道。",
-        ],
-        "docs": [],
-    },
 }
 
 
@@ -316,9 +265,7 @@ def _mask_webhook_url(url: str) -> str:
 def _public_config(kind: str, config: dict) -> dict:
     """配置里允许回显的字段（非敏感）。"""
     out: dict[str, Any] = {}
-    if kind == "qq":
-        out["target"] = str(config.get("target") or "")
-    elif kind == "wecom":
+    if kind == "wecom":
         # 企业微信 URL 含 key，只回显脱敏地址
         out["webhook_masked"] = _mask_webhook_url(str(config.get("webhook_masked") or config.get("url") or ""))
     elif kind == "wecom_aibot":
@@ -326,21 +273,6 @@ def _public_config(kind: str, config: dict) -> dict:
         out["targets"] = [str(t) for t in (config.get("targets") or []) if str(t).strip()]
         out["ws_url"] = str(config.get("ws_url") or "")
         out["admin_user_ids"] = _normalize_admin_user_ids(config.get("admin_user_ids"))
-    elif kind == "webhook":
-        out["url"] = str(config.get("url") or "")
-        out["method"] = str(config.get("method") or "POST").upper()
-        out["content_type"] = str(config.get("content_type") or "application/json")
-        out["template"] = str(config.get("template") or "")  # {body} 占位
-        headers = config.get("headers") or {}
-        if isinstance(headers, dict):
-            # 只保留非敏感头名；值不含密钥类字段
-            safe = {}
-            for k, v in headers.items():
-                lk = str(k).lower()
-                if lk in ("authorization", "x-api-key", "token", "secret", "password"):
-                    continue
-                safe[str(k)] = str(v)
-            out["headers"] = safe
     return out
 
 
@@ -382,16 +314,7 @@ def _channel_health(kind: str, cfg: dict, meta: dict) -> dict[str, Any]:
     """连接/配置健康，与 enabled 开关无关。"""
     cfg = cfg or {}
     label, level = "未检测", "unknown"
-    if kind == "qq":
-        target = str(cfg.get("target") or "").strip()
-        if not target:
-            label, level = "未配置目标", "bad"
-        elif meta.get("last_test_at"):
-            label = "测试通过" if meta.get("last_test_ok") else "测试失败"
-            level = "ok" if meta.get("last_test_ok") else "bad"
-        else:
-            label, level = "需 NapCat 在线", "warn"
-    elif kind in ("wecom", "webhook"):
+    if kind == "wecom":
         if meta.get("last_test_at"):
             label = "测试通过" if meta.get("last_test_ok") else "测试失败"
             level = "ok" if meta.get("last_test_ok") else "bad"
@@ -410,9 +333,6 @@ def _channel_health(kind: str, cfg: dict, meta: dict) -> dict[str, Any]:
 
 
 def _normalize(kind: str, config: dict) -> dict:
-    if kind == "qq":
-        target = str((config or {}).get("target") or "").strip()
-        return {"target": target}
     if kind == "wecom":
         # 企业微信群机器人：URL 含 key，归入 secret；config 只存脱敏预览
         url = str((config or {}).get("url") or (config or {}).get("webhook_url") or "").strip()
@@ -434,26 +354,6 @@ def _normalize(kind: str, config: dict) -> dict:
             "targets": targets,
             "ws_url": ws_url,
             "admin_user_ids": _normalize_admin_user_ids((config or {}).get("admin_user_ids")),
-        }
-    if kind == "webhook":
-        url = str((config or {}).get("url") or "").strip()
-        if not url.startswith(("http://", "https://")):
-            raise ChannelError("bad_url", "webhook url must be http(s)")
-        url = _assert_safe_webhook_url(url)
-        method = str((config or {}).get("method") or "POST").upper()
-        if method not in ("POST", "PUT"):
-            raise ChannelError("bad_method", method)
-        headers = {}
-        raw_h = (config or {}).get("headers") or {}
-        if isinstance(raw_h, dict):
-            for k, v in raw_h.items():
-                headers[str(k)] = str(v)
-        return {
-            "url": url,
-            "method": method,
-            "content_type": str((config or {}).get("content_type") or "application/json"),
-            "template": str((config or {}).get("template") or ""),
-            "headers": headers,
         }
     raise ChannelError("bad_kind", kind)
 
@@ -480,22 +380,6 @@ def _normalize_secret(kind: str, secret: dict | None, config: dict | None = None
                 raise ChannelError("bad_url", "wecom webhook must be http(s)")
             url = _assert_safe_webhook_url(url)
             out["webhook_url"] = url
-    elif kind == "webhook":
-        # 敏感头 / token 整段加密
-        sens_headers = {}
-        raw_h = secret.get("headers") or {}
-        if isinstance(raw_h, dict):
-            for k, v in raw_h.items():
-                if str(v):
-                    sens_headers[str(k)] = str(v)
-        if sens_headers:
-            out["headers"] = sens_headers
-        tok = str(secret.get("token") or "").strip()
-        if tok:
-            out["token"] = tok
-    elif kind == "qq":
-        # QQ 无本地密钥；保留扩展位
-        pass
     return out
 
 
@@ -532,15 +416,11 @@ def list_platforms() -> list[dict[str, Any]]:
 
 
 class ChannelStore:
-    def __init__(self, db: Database, master_key: str = "", qq_sender=None):
+    def __init__(self, db: Database, master_key: str = ""):
         self.db = db
         self.master_key = master_key or os.environ.get("AYANA_NOTIFY_CHANNEL_KEY", "")
-        self._qq_sender = qq_sender  # async (target, body) -> bool
         self._aibot_manager = None  # WeComAibotManager | None
         self._mlog = None  # MessageLog | None
-
-    def set_qq_sender(self, sender) -> None:
-        self._qq_sender = sender
 
     def set_aibot_manager(self, manager) -> None:
         self._aibot_manager = manager
@@ -678,13 +558,6 @@ class ChannelStore:
         if not self.master_key:
             raise ChannelError("missing_key", "notify_channel_key required")
         return self.master_key
-
-    def ensure_default_qq(self, admin_target: str = "") -> None:
-        """已废弃：全新安装不再自动创建 QQ 渠道。
-
-        保留方法以免外部调用报错；始终不写入。老实例已有渠道不受影响。
-        """
-        return
 
     def list_meta(self) -> list[dict[str, Any]]:
         rows = self.db.query(
@@ -958,9 +831,6 @@ class ChannelStore:
         cfg = ch["config"]
         sec = ch["secret"]
         try:
-            if kind == "qq":
-                tgt = target or str(cfg.get("target") or "")
-                return await self._send_qq({"target": tgt}, body)
             if kind == "wecom":
                 return await self._send_wecom(sec, body)
             if kind == "wecom_aibot":
@@ -971,8 +841,6 @@ class ChannelStore:
                         tgts = [str(cfg.get("target")).strip()]
                     chatid = tgts[0] if tgts else ""
                 return await self._send_wecom_aibot(channel_id, sec, body, chatid)
-            if kind == "webhook":
-                return await self._send_webhook(cfg, sec, body)
             return False, f"unknown_kind:{kind}"
         except asyncio.CancelledError:
             raise
@@ -982,15 +850,6 @@ class ChannelStore:
             # 明文不驻留
             if isinstance(sec, dict):
                 sec.clear()
-
-    async def _send_qq(self, cfg: dict, body: str) -> tuple[bool, str]:
-        if not self._qq_sender:
-            return False, "qq_sender_unavailable"
-        target = str(cfg.get("target") or "").strip()
-        if not target:
-            return False, "missing_target"
-        ok = await self._qq_sender(target, body)
-        return (True, "") if ok else (False, "qq_send_failed")
 
     async def _send_wecom_aibot(
         self, channel_id: str, sec: dict, body: str, target: str
@@ -1059,51 +918,6 @@ class ChannelStore:
                 if errcode != 0:
                     return False, f"wecom_{errcode}:{str(data.get('errmsg') or '')[:80]}"
                 return True, ""
-
-    async def _send_webhook(self, cfg: dict, sec: dict, body: str) -> tuple[bool, str]:
-        import aiohttp
-
-        url = str(cfg.get("url") or "").strip()
-        if not url:
-            return False, "missing_url"
-        try:
-            url = _assert_safe_webhook_url(url)
-        except ChannelError as e:
-            return False, f"bad_url:{e}"
-        headers: dict[str, str] = {}
-        for k, v in (cfg.get("headers") or {}).items():
-            headers[str(k)] = str(v)
-        for k, v in (sec.get("headers") or {}).items():
-            headers[str(k)] = str(v)
-        token = str(sec.get("token") or "")
-        if token and "Authorization" not in {k.title(): k for k in headers}:
-            headers["Authorization"] = f"Bearer {token}"
-        content_type = str(cfg.get("content_type") or "application/json")
-        template = str(cfg.get("template") or "")
-        method = str(cfg.get("method") or "POST").upper()
-        if content_type == "application/json":
-            headers.setdefault("Content-Type", "application/json")
-            if template:
-                # 模板中 {body} 替换为 JSON 字符串
-                payload_txt = template.replace("{body}", json.dumps(body, ensure_ascii=False))
-                try:
-                    data: Any = json.loads(payload_txt)
-                except Exception:
-                    data = {"text": body}
-            else:
-                data = {"text": body}
-            body_arg: Any = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        else:
-            headers.setdefault("Content-Type", content_type)
-            text = template.replace("{body}", body) if template else body
-            body_arg = text.encode("utf-8")
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.request(method, url, data=body_arg, headers=headers, allow_redirects=False) as resp:
-                txt = await resp.text()
-                if 200 <= resp.status < 300:
-                    return True, ""
-                return False, f"http_{resp.status}:{txt[:120]}"
 
     async def test(self, channel_id: str, actor: str = "web", target: str = "") -> dict[str, Any]:
         meta = self.get_meta(channel_id)

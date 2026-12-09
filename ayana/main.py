@@ -1,4 +1,4 @@
-"""Ayana 入口：装配监控/告警/推送服务、Web、OneBot、后台任务。"""
+"""Ayana 入口：装配监控/告警/推送服务、Web、企微机器人、后台任务。"""
 
 from __future__ import annotations
 
@@ -21,18 +21,12 @@ from .db import Database, now
 from .incidents import IncidentService
 from .instance import acquire_single_instance_lock
 from .notify import Notifier
-from .watchdog import Watchdog
 from .notify_channels import ChannelStore
 from .monitor import HostMonitor
 from .wecom_aibot import WeComAibotManager
 from .wecom_bot import WeComBot
 from .messagelog import MessageLog
-from .onewbot import OneBotServer
-from .access import AccessControl
 from .prom import PromClient
-from .promconfig import build_prom_config_service
-from .exttx import ExtTxService
-from .qqbot import QQBot
 from .web import WebApp
 
 log = logging.getLogger("ayana")
@@ -49,6 +43,30 @@ def setup_logging(level: str, log_file: str | None = None) -> None:
     )
 
 
+def _resolve_auth(db: Database, cfg: dict) -> AuthService:
+    """口令 pepper：专用 web_auth_pepper；旧部署曾用 onewbot_token，登录后自动迁移。"""
+    dedicated = str(cfg.get("web_auth_pepper") or "")
+    onewbot = str(cfg.get("onewbot_token") or "")
+    pepper = dedicated or onewbot
+    legacy: list[str] = []
+    if dedicated and onewbot and dedicated != onewbot:
+        legacy = [onewbot]
+    if not dedicated:
+        log.warning(
+            "web_auth_pepper not set; falling back to onewbot_token for password pepper. "
+            "Set AYANA_WEB_AUTH_PEPPER to a dedicated secret."
+        )
+    return AuthService(
+        db,
+        pepper=pepper,
+        session_ttl=int(cfg.get("web_session_ttl_sec", 43200)),
+        max_failed=int(cfg.get("web_max_failed_logins", 8)),
+        lockout=int(cfg.get("web_lockout_sec", 900)),
+        totp_key=cfg.get("totp_encrypt_key") or "",
+        legacy_peppers=legacy,
+    )
+
+
 class App:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -56,29 +74,7 @@ class App:
         import os
         log.info("db path resolved to: %s (base_dir=%s) cwd=%s abs=%s",
                  self.db.path, cfg.get("base_dir", ""), os.getcwd(), os.path.abspath(self.db.path))
-        dedicated = str(cfg.get("web_auth_pepper") or "")
-        onewbot = str(cfg.get("onewbot_token") or "")
-        pepper = dedicated or onewbot
-        legacy: list[str] = []
-        if dedicated and onewbot and dedicated != onewbot:
-            # 专用 pepper：历史哈希可能用 onewbot_token，登录成功后自动迁移
-            legacy = [onewbot]
-        if not dedicated:
-            log.warning(
-                "web_auth_pepper not set; falling back to onewbot_token for password pepper. "
-                "Set AYANA_WEB_AUTH_PEPPER to a dedicated secret."
-            )
-        self.auth = AuthService(
-            self.db,
-            pepper=pepper,
-            session_ttl=int(cfg.get("web_session_ttl_sec", 43200)),
-            max_failed=int(cfg.get("web_max_failed_logins", 8)),
-            lockout=int(cfg.get("web_lockout_sec", 900)),
-            totp_key=cfg.get("totp_encrypt_key") or "",
-            legacy_peppers=legacy,
-        )
-        self.policy = AccessControl(self.db, admin_qq=str(cfg.get("admin_qq") or ""),
-                                    admin_wecom_users=cfg.get("admin_wecom_users") or [])
+        self.auth = _resolve_auth(self.db, cfg)
         self.prom = PromClient(cfg.get("prometheus_url", "http://127.0.0.1:9090"))
         # 首登/设置页写入的运行时覆盖（DB meta），优先于 config.json
         try:
@@ -89,33 +85,15 @@ class App:
         except Exception as e:
             log.warning("load prometheus_url meta failed: %s", e)
         self.incidents = IncidentService(self.db)
-        self.notifier = Notifier(self.db, default_target="")
+        self.notifier = Notifier(self.db)
         self.alert_ingest = AlertIngest(self.db, incidents=self.incidents, notifier=self.notifier)
-        self.notifier.set_default_target(
-            f"user:{cfg['admin_qq']}" if cfg.get("admin_qq") else ""
-        )
         self.channel_store = ChannelStore(
             self.db,
             master_key=cfg.get("notify_channel_key") or "",
         )
         self.notifier.set_channel_store(self.channel_store)
         self.incidents.notifier = self.notifier
-        self.watchdog = Watchdog(self.db, self.incidents, notifier=self.notifier)
-        self._node_name = str(cfg.get("node_name") or "")
         self.host_monitor = HostMonitor(self.prom)
-        try:
-            self.promconfig = build_prom_config_service(
-                self.db, cfg, prom=self.prom
-            )
-        except Exception as e:
-            log.warning("promconfig disabled: %s", e)
-            self.promconfig = None
-        self.exttx = ExtTxService(
-            self.db,
-            incidents=self.incidents,
-            notifier=self.notifier,
-            pepper=cfg.get("web_auth_pepper") or "",
-        )
         self.aibot_manager = WeComAibotManager()
         self.channel_store.set_aibot_manager(self.aibot_manager)
         self.mlog = MessageLog(self.db)
@@ -134,22 +112,18 @@ class App:
         except Exception as e:
             log.warning("nodewatch disabled: %s", e)
             self.nodewatch = None
-        self.ob = OneBotServer(cfg["onewbot_token"], int(cfg.get("self_id") or 0))
-        self.qq = QQBot(
+        self.wecom_bot = WeComBot(
             self.db,
-            self.ob,
             self.incidents,
-            self.policy,
             self.notifier,
-            admin_qq=str(cfg.get("admin_qq") or ""),
-            admin_wecom_users=cfg.get("admin_wecom_users") or [],
+            aibot_manager=self.aibot_manager,
             channel_store=self.channel_store,
-            version=VERSION,
+            mlog=self.mlog,
+            admin_wecom_users=cfg.get("admin_wecom_users") or [],
         )
         self.webapp = WebApp(
             self.db,
             self.auth,
-            self.policy,
             self.incidents,
             self.prom,
             static_dir=Path(__file__).resolve().parent / "static",
@@ -161,9 +135,7 @@ class App:
             host_monitor=self.host_monitor,
             aibot_manager=self.aibot_manager,
             mlog=self.mlog,
-            promconfig=self.promconfig,
             nodewatch=getattr(self, "nodewatch", None),
-            exttx=self.exttx,
             alertmanager_webhook_path=cfg.get("alertmanager_webhook_path") or "/hooks/alertmanager",
         )
         self._stop = asyncio.Event()
@@ -237,24 +209,15 @@ class App:
         except Exception as e:
             log.warning("setup init failed: %s", e)
 
-        ws_app = web.Application()
-        ws_app.router.add_get(self.cfg.get("ws_path", "/ws"), self.ob.handle_ws)
         http_app = self.webapp.build()
 
-        ws_runner = web.AppRunner(ws_app)
         http_runner = web.AppRunner(http_app)
-        await ws_runner.setup()
         await http_runner.setup()
-        ws_site = web.TCPSite(
-            ws_runner, self.cfg.get("ws_host", "127.0.0.1"), int(self.cfg.get("ws_port", 6199))
-        )
         http_site = web.TCPSite(
             http_runner, self.cfg.get("http_host", "127.0.0.1"), int(self.cfg.get("http_port", 6200))
         )
-        await ws_site.start()
         await http_site.start()
-        log.info("Ayana v%s ws=%s:%s%s http=%s:%s", VERSION,
-                 self.cfg.get("ws_host"), self.cfg.get("ws_port"), self.cfg.get("ws_path"),
+        log.info("Ayana v%s http=%s:%s", VERSION,
                  self.cfg.get("http_host"), self.cfg.get("http_port"))
 
         # 后台：outbox、周期对账、事件关联、检查调度
@@ -262,21 +225,11 @@ class App:
         self._bg_tasks.append(asyncio.create_task(self._bg_reconcile()))
         self._bg_tasks.append(asyncio.create_task(self._bg_correlate()))
         self._bg_tasks.append(asyncio.create_task(self._bg_maintenance()))
-        self._bg_tasks.append(asyncio.create_task(self._bg_watchdog()))
 
-        # 推送通道：QQ 走 OneBot；多渠道由 ChannelStore 路由
-        async def _sender(target: str, body: str) -> bool:
-            return await self.ob.send_to_target(target, body)
-
-        self.notifier.set_sender(_sender)
-        self.channel_store.set_qq_sender(_sender)
-        self.wecom_bot = WeComBot(self.qq, self.aibot_manager, self.channel_store, self.mlog,
-                                  node_name=str(getattr(self, "_node_name", "") or ""))
-        self.qq.mlog = self.mlog
+        # 多渠道由 ChannelStore 路由（企微群机器人 / 智能机器人）
         self.aibot_manager._on_message = self.wecom_bot.on_channel_frame
-        # 全新安装不预置任何通知渠道（含 QQ）；由用户主动添加。
+        # 全新安装不预置任何通知渠道；由用户主动添加。
         self._bg_tasks.append(asyncio.create_task(self._bg_aibot()))
-        self._bg_tasks.append(asyncio.create_task(self._bg_ext_watch()))
 
         if getattr(self, "nodewatch", None):
             try:
@@ -309,20 +262,7 @@ class App:
             await self.aibot_manager.stop_all()
         except Exception:
             pass
-        await ws_runner.cleanup()
         await http_runner.cleanup()
-
-    async def _bg_ext_watch(self) -> None:
-        """外部事务：running 超时 + 心跳失联 + 计划漏跑。"""
-        while not self._stop.is_set():
-            try:
-                self.exttx.watch_tick()
-            except Exception:
-                log.exception("ext watch tick failed")
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=60)
-            except asyncio.TimeoutError:
-                pass
 
     async def _bg_outbox(self) -> None:
         while not self._stop.is_set():
@@ -416,18 +356,6 @@ class App:
             except asyncio.TimeoutError:
                 pass
 
-    async def _bg_watchdog(self) -> None:
-        """停滞工单巡检：无进展超过间隔即复核（证据门重踢）。"""
-        while not self._stop.is_set():
-            try:
-                self.watchdog.sweep()
-            except Exception:
-                log.exception("watchdog sweep failed")
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=60)
-            except asyncio.TimeoutError:
-                pass
-
     async def _bg_correlate(self) -> None:
         """同步 episode→Incident（孤儿修复）。
 
@@ -499,21 +427,7 @@ async def amain(config_path: str) -> None:
 
 def _build_auth_for_ops(cfg: dict, db: Database) -> AuthService:
     """与 App 同一套 pepper 逻辑，供本地运维 CLI 使用。"""
-    dedicated = str(cfg.get("web_auth_pepper") or "")
-    onewbot = str(cfg.get("onewbot_token") or "")
-    pepper = dedicated or onewbot
-    legacy: list[str] = []
-    if dedicated and onewbot and dedicated != onewbot:
-        legacy = [onewbot]
-    return AuthService(
-        db,
-        pepper=pepper,
-        session_ttl=int(cfg.get("web_session_ttl_sec", 43200)),
-        max_failed=int(cfg.get("web_max_failed_logins", 8)),
-        lockout=int(cfg.get("web_lockout_sec", 900)),
-        totp_key=cfg.get("totp_encrypt_key") or "",
-        legacy_peppers=legacy,
-    )
+    return _resolve_auth(db, cfg)
 
 
 def _write_one_time_password(db: Database, password: str, filename: str) -> Path | None:

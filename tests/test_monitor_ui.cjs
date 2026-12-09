@@ -97,8 +97,11 @@ test("the resource view keeps the shared business region without the checks form
   assert.ok(!html.includes('id="monitor-configure"'));
   assert.ok(!html.includes('id="promconfig-ne"'));
   assert.ok(!html.includes("pc-ne-"));
-  assert.ok(html.includes('data-sub="metrics"')); assert.ok(html.includes('data-sub="prom"'));
-  const metrics = html.slice(html.indexOf('id="monitor-sub-metrics"'), html.indexOf('id="monitor-sub-prom"'));
+  // promconfig 子页已随 Prometheus 配置管理移除
+  assert.ok(html.includes('data-sub="metrics"')); assert.ok(html.includes('data-sub="hosts"'));
+  assert.ok(!html.includes('data-sub="prom"'));
+  assert.ok(!html.includes('id="monitor-sub-prom"'));
+  const metrics = html.slice(html.indexOf('id="monitor-sub-metrics"'), html.indexOf('id="monitor-sub-hosts"'));
   assert.ok(metrics.includes('id="monitor-business"'));
   assert.ok(metrics.indexOf('id="monitor-body"') < metrics.indexOf('id="monitor-business"'));
 });
@@ -313,24 +316,6 @@ test("range changes bind metric requests and ignore old historical results", asy
   previous.resolve(metricsFor("sora", "1h")); await old;
   assert.ok(env.nodes.get("monitor-body").textContent.includes("sora 6h 当前指标"));
   assert.ok(!env.nodes.get("monitor-body").textContent.includes("sora 1h 当前指标"));
-});
-
-test("prometheus check actions only act when a job label locates the scrape task", async () => {
-  const env = environment();
-  env.run("renderMonitorBusiness(" + JSON.stringify(businessFor("control", [probe])) + ", 'control')");
-  assert.ok(env.nodes.get("monitor-business").textContent.includes("无法定位来源配置"));
-  env.run("renderMonitorBusiness(" + JSON.stringify(businessFor("control", [{ ...probe, required: true, labels: { job: "rules" } }])) + ", 'control')");
-  assert.ok(env.nodes.get("monitor-business").textContent.includes("规则可在高级入口配置"));
-  env.run("renderMonitorBusiness(" + JSON.stringify(businessFor("control", [{ ...probe, labels: { job: "probe-web", instance: "web:9115" } }])) + ", 'control')");
-  const remove = env.nodes.get("monitor-business").querySelectorAll("button").find((button) => button.textContent === "删除");
-  assert.ok(remove);
-  await remove.click();
-  assert.ok(env.nodes.get("modal-body").textContent.includes("probe-web"));
-  const confirm = env.nodes.get("modal-body").querySelectorAll("button").find((button) => button.textContent === "确认删除");
-  assert.ok(!env.calls.some((call) => call.url === "/api/promconfig/jobs/delete"));
-  await confirm.click();
-  assert.equal(env.calls.filter((call) => call.url === "/api/promconfig/jobs/delete").length, 1);
-  assert.equal(env.calls.find((call) => call.url === "/api/promconfig/jobs/delete").body.job_name, "probe-web");
 });
 
 test("completed check creation returns to its host resource summary", async () => {

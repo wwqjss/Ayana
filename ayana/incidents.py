@@ -1,8 +1,7 @@
 """Incident 统一收敛（P0-04）。
 
 唯一入口：IncidentService.reconcile(inc_id)。
-- verification passed 不能单独 recovered
-- firing / unknown Action / need_human 阻塞 recovered
+- 告警全部 resolved（来源明确恢复）即 recovered
 - manual closed ≠ recovered
 - generation：复发递增；旧 generation 结果只进历史
 """
@@ -39,7 +38,6 @@ def _severity_higher(a: str, b: str) -> str:
 class IncidentService:
     def __init__(self, db: Database):
         self.db = db
-        self.prom = None  # 恢复证据评估（可选注入）；缺失时视为证据不足
         self.notifier = None  # 通知出口（可选注入）；缺失时事件仅落库
 
     def upsert_from_episode(self, episode_id: str) -> str:
@@ -220,9 +218,8 @@ class IncidentService:
             # 同事件还有别的问题在响，先别闭环。
             # 不要把 stage 打成 watching：那会把事件踢出 Agent 捞取窗口。
             return
-        # 告警消失 ≠ 恢复（软约束第 4 条对状态机同样生效）：
-        # 恢复结论必须有按故障类型匹配契约的、新鲜有效的证据。
-        self._claim_recovery_with_evidence(inc_id, episode_id=episode_id)
+        # 来源明确 resolved（告警全部消失）即恢复
+        self._force_recovered(inc_id, episode_id=episode_id)
 
     def episode_is_current(self, inc_id: str, episode: dict) -> bool:
         """旧代恢复补偿不能清理当前故障；首条 episode 由代次事件明确绑定。"""
@@ -251,8 +248,7 @@ class IncidentService:
                 return True
         return float(episode["first_seen"] or 0) >= float(generation["at"])
 
-    def ensure_recovery_event(self, inc_id: str, *, episode_id: str = "",
-                              evidence: dict | None = None) -> int | None:
+    def ensure_recovery_event(self, inc_id: str, *, episode_id: str = "") -> int | None:
         """已确认的恢复每代只记录一次；状态与事件应在同一外层事务提交。"""
         with self.db.tx() as conn:
             row = conn.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
@@ -279,170 +275,11 @@ class IncidentService:
                 "incident_resolved", "目标已恢复", incident_id=inc_id, episode_id=episode_id,
                 payload={"episode_id": episode_id, "generation": int(row["generation"] or 1),
                          "reason": "目标已恢复", "resolution_basis": row["resolution_basis"],
-                         "evidence": evidence, "body": fmt_incident_resolved(snapshot)},
+                         "body": fmt_incident_resolved(snapshot)},
             )
-
-    def _recovery_evidence(self, ep: dict) -> dict[str, Any]:
-        """按故障类型匹配验证契约，评估新鲜恢复证据。"""
-        from .verify_profiles import recovery_evidence_contract
-
-        contract = recovery_evidence_contract(
-            alertname=ep.get("alertname") or "",
-            problem_family=ep.get("problem_family") or "",
-        )
-        if contract is None:
-            return {"verdict": "no_contract", "contract": ""}
-        prom = getattr(self, "prom", None)
-        if prom is None:
-            return {"verdict": "none", "contract": getattr(contract, "id", "")}
-        try:
-            out = prom.evaluate_recovery_evidence_sync(
-                contract,
-                asset_id=ep.get("asset_id") or "",
-                service=ep.get("object_id") or "",
-            )
-            return dict(out)
-        except Exception as exc:  # noqa: BLE001 — 证据源故障视为证据不足
-            log.warning("recovery evidence source failed for episode %s", ep.get("id"), exc_info=True)
-            return {"verdict": "none", "contract": getattr(contract, "id", ""),
-                    "error": str(exc)[:120]}
-
-    # 恢复证据缺失超时（秒）：超过此时长仍无新鲜证据则转人工
-    RECOVERY_EVIDENCE_TIMEOUT_SEC = 1200
-
-    def _claim_recovery_with_evidence(self, inc_id: str, *, episode_id: str = "") -> None:
-        """恢复声明必须有新鲜有效证据；无证据/证据否决都不得 recovered。"""
-        row = self.db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,))
-        if not row or row["status"] != "open":
-            return
-        row = dict(row)
-        gen = int(row["generation"] or 1)
-        ev = self._incident_recovery_evidence(inc_id, gen)
-        verdict = ev.get("verdict")
-        if verdict == "green":
-            self._force_recovered(inc_id, episode_id=episode_id, evidence=ev, generation=gen)
-        elif verdict == "red":
-            self.db.event(
-                "recovery_claim_rejected",
-                "恢复声明被新近证据否决，故障仍未恢复",
-                incident_id=inc_id, episode_id=episode_id,
-                payload={"evidence": ev},
-            )
-        elif verdict == "no_contract":
-            self._close_unverified(inc_id, episode_id=episode_id, reason="no_recovery_contract", generation=gen)
-        else:
-            self._await_or_escalate_recovery(inc_id, row, ev, episode_id=episode_id, gen=gen)
-
-    def _await_or_escalate_recovery(
-        self, inc_id: str, row: dict, ev: dict, *, episode_id: str = "", gen: int = 1,
-    ) -> None:
-        """证据不足时去重记录等待事件；超时后转人工并通知。"""
-        boundary = self.db.query_one(
-            "SELECT COALESCE(MAX(id),0) AS bid FROM events WHERE incident_id=? AND type IN"
-            " ('generation_bumped','incident_reopened','incident_opened')",
-            (inc_id,),
-        )
-        bid = int(boundary["bid"]) if boundary else 0
-        first_await = self.db.query_one(
-            "SELECT id,at FROM events WHERE incident_id=?"
-            " AND type='recovery_claim_awaiting_evidence' AND id>?"
-            " ORDER BY id ASC LIMIT 1",
-            (inc_id, bid),
-        )
-        if not first_await:
-            self.db.event(
-                "recovery_claim_awaiting_evidence",
-                "告警已恢复但缺少新鲜恢复证据，等待确认",
-                incident_id=inc_id, episode_id=episode_id,
-                payload={"evidence": ev},
-            )
-            return
-        if int(row.get("need_human") or 0):
-            return  # 已转人工，不再重复
-        if now() - float(first_await["at"]) < self.RECOVERY_EVIDENCE_TIMEOUT_SEC:
-            return
-        reason = "recovery_evidence_timeout"
-        self.set_need_human(inc_id, reason)
-        try:
-            from .fmt import fmt_escalate
-
-            body = fmt_escalate(dict(row), reason)
-        except Exception:  # noqa: BLE001
-            log.warning("fmt_escalate failed for %s", inc_id, exc_info=True)
-            body = f"需要你处理\n{row['title']}\n原因: 恢复证据缺失超时"
-        event_id = self.db.event(
-            "agent_escalated",
-            f"escalate: {reason}",
-            incident_id=inc_id,
-            payload={"reason": reason, "body": body, "generation": gen},
-        )
-        if self.notifier and event_id:
-            try:
-                self.notifier.enqueue_for_event(event_id, body=body, typ="agent_escalated")
-            except Exception:  # noqa: BLE001
-                log.warning("notify agent_escalated failed for %s", inc_id, exc_info=True)
-
-    def _incident_recovery_evidence(self, inc_id: str, gen: int) -> dict:
-        """All current failure contracts must have evidence; one healthy sibling is insufficient."""
-        from .verify_profiles import recovery_evidence_contract
-
-        checks = []
-        seen = set()
-        for row in self.db.query("SELECT * FROM alert_episodes WHERE incident_id=?", (inc_id,)):
-            ep = dict(row)
-            if not self.episode_is_current(inc_id, ep):
-                continue
-            contract = recovery_evidence_contract(alertname=ep["alertname"] or "", problem_family=ep["problem_family"] or "")
-            key = (contract.id if contract else "", ep["asset_id"], ep["object_id"])
-            if key in seen:
-                continue
-            seen.add(key)
-            if not ep["asset_id"]:
-                evidence = {"verdict": "none", "reason": "unbound_target"}
-            elif ep["object_id"] or (contract and contract.object_kind == "host"):
-                evidence = self._recovery_evidence(ep)
-            elif contract is None:
-                # 无契约且无对象：诚实判不可验证，走 no_contract 关单出口，
-                # 不得永远停在 none 里干等超时。
-                evidence = {"verdict": "no_contract", "contract": ""}
-            else:
-                evidence = {"verdict": "none", "reason": "unbound_target"}
-            checks.append({"episode_id": ep["id"], **evidence})
-        verdicts = [check.get("verdict") for check in checks]
-        verdict = ("red" if "red" in verdicts else "no_contract" if "no_contract" in verdicts
-                   else "green" if verdicts and all(v == "green" for v in verdicts) else "none")
-        return {"verdict": verdict, "generation": gen, "checks": checks}
-
-    def _close_unverified(self, inc_id: str, *, episode_id: str = "", reason: str = "",
-                          generation: int | None = None) -> None:
-        """无恢复证据也不得谎称 recovered：诚实关闭为未证实恢复。"""
-        t = now()
-        with self.db.tx() as conn:
-            cur = conn.execute(
-                "UPDATE incidents SET status='closed', stage='done', outcome='closed_unverified',"
-                " resolution_basis=?, close_reason='目标已恢复但无恢复验证契约', updated_at=?,"
-                " need_human=0, need_human_reason=''"
-                " WHERE id=? AND status='open' AND (? IS NULL OR generation=?)",
-                (reason or "no_recovery_contract", t, inc_id, generation, generation),
-            )
-            if cur.rowcount != 1:
-                return
-            conn.execute(
-                "INSERT INTO events(incident_id, at, type, title, payload_json) VALUES(?,?,?,?,?)",
-                (inc_id, t, "incident_closed",
-                 "已关闭（未证实恢复）",
-                 json.dumps({"reason": reason or "no_recovery_contract",
-                             "episode_id": episode_id,
-                             "note": "no evidence, never claimed recovered"},
-                            ensure_ascii=False)),
-            )
-        self.db.audit("system", "incident", "incident_closed_unverified",
-                      asset_id="", object_id=inc_id,
-                      detail={"reason": reason or "no_recovery_contract"},
-                      incident_id=inc_id, channel="system")
 
     def _force_recovered(
-        self, inc_id: str, *, episode_id: str = "", evidence: dict | None = None,
+        self, inc_id: str, *, episode_id: str = "",
         generation: int | None = None,
     ) -> dict[str, Any]:
         """证据充分的目标恢复即闭环：outcome=recovered，理由=目标已恢复。"""
@@ -460,7 +297,7 @@ class IncidentService:
                 return {"ok": False, "error": "still_firing"}
             if row["status"] in ("resolved", "closed"):
                 if row["status"] == "resolved":
-                    self.ensure_recovery_event(inc_id, episode_id=episode_id, evidence=evidence)
+                    self.ensure_recovery_event(inc_id, episode_id=episode_id)
                 return {"ok": True, "status": row["status"], "outcome": row["outcome"] or ""}
             gen = int(row["generation"] or 1)
             conn.execute(
@@ -470,7 +307,7 @@ class IncidentService:
                 " WHERE id=?",
                 (t, t, inc_id),
             )
-            self.ensure_recovery_event(inc_id, episode_id=episode_id, evidence=evidence)
+            self.ensure_recovery_event(inc_id, episode_id=episode_id)
         return {"ok": True, "status": "resolved", "outcome": "recovered", "generation": gen}
 
     def bump_generation(self, inc_id: str) -> int:
@@ -493,23 +330,13 @@ class IncidentService:
             )
         return gen
 
-    def close_manual(
-        self, inc_id: str, reason: str, actor: str = "web_user", *,
-        policy=None, actor_type: str = "web_user", is_admin: bool = False,
-    ) -> dict[str, Any]:
+    def close_manual(self, inc_id: str, reason: str) -> dict[str, Any]:
         """人工关闭：closed_at/reason；不伪造 resolved_at；outcome=closed_unverified。"""
         t = now()
         with self.db.tx() as conn:
             row = conn.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
             if not row:
                 return {"ok": False, "error": "not_found"}
-            if policy is not None:
-                visible = policy.check(
-                    subject_type=actor_type, subject_id=actor,
-                    capability="asset.summary", asset_id=row["asset_id"], object_id="*",
-                )
-                if not is_admin or not visible.get("allowed"):
-                    return {"ok": False, "error": "permission_denied"}
             conn.execute(
                 "UPDATE incidents SET status='closed', stage='done',"
                 " closed_at=?, close_reason=?, outcome='closed_unverified',"
@@ -633,13 +460,9 @@ class IncidentService:
         basis = resolution_basis or inc.get("resolution_basis") or ""
 
         if already == "open" and not blocked and n_firing == 0:
-            ev = self._incident_recovery_evidence(inc_id, gen)
-            if ev.get("verdict") == "green":
-                self._force_recovered(inc_id, evidence=ev, generation=gen)
-                return self.reconcile(inc_id, resolution_basis="target_recovered")
-            # 证据不足/被否决：保持 open/watching，outcome unknown
-            outcome = "unknown"
-            stage = "watching" if stage in ("pending", "verifying", "executing") else stage
+            # 无 firing episode 视为来源已恢复
+            self._force_recovered(inc_id, generation=gen)
+            return self.reconcile(inc_id, resolution_basis="target_recovered")
         elif already == "open":
             outcome = "unrecovered" if n_firing else "unknown"
             if need:

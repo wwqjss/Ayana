@@ -17,7 +17,6 @@ from ayana.business import host_health_view
 from ayana.db import Database, now
 from ayana.fmt import ZH_EVENT, ZH_STAGE, ZH_STATUS
 from ayana.health import sample_state
-from ayana.access import AccessControl as Policy
 from ayana.prom import series_key, summarize_probe
 
 
@@ -104,53 +103,6 @@ class TestHostHealthView(unittest.TestCase):
         self.assertEqual(view["health_dot"]["state"], "collect_error")
 
 
-class TestPolicyUnifiedEvaluation(unittest.TestCase):
-    """Display and execution use the same authenticated-account decision."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.db = Database(Path(self.tmp.name) / "t.db")
-        self.policy = Policy(self.db)
-        for username, admin in (("admin", 1), ("viewer", 0)):
-            self.db.execute(
-                "INSERT INTO users(username,password_hash,is_admin,created_at,updated_at) VALUES(?,?,?,?,?)",
-                (username, "test-hash", admin, now(), now()),
-            )
-
-    def tearDown(self):
-        self.db.close()
-        self.tmp.cleanup()
-
-    def test_check_and_display_match_for_human_write(self):
-        args = dict(subject_type="web_user", subject_id="admin", capability="promconfig.write",
-                    asset_id="a1", object_id="o1")
-        self.assertEqual(self.policy.check(**args), self.policy.effective_decision(**args))
-        self.assertEqual(self.policy.check(**args)["decision"], "approval_required")
-
-    def test_auto_write_requires_trusted_session_in_both_views(self):
-        args = dict(subject_type="web_user", subject_id="admin", capability="promconfig.write", auto=True)
-        checked = self.policy.check(**args)
-        self.assertEqual(checked, self.policy.effective_decision(**args))
-        self.assertFalse(checked["allowed"])
-        self.assertEqual(checked["reason"], "trusted_session_context_required")
-
-    def test_authenticated_viewer_reads_without_approval(self):
-        decision = self.policy.effective_decision(subject_type="web_user", subject_id="viewer",
-                                                  capability="asset.summary", asset_id="a1")
-        self.assertTrue(decision["allowed"])
-        self.assertEqual(decision["decision"], "automatic")
-        self.assertFalse(decision["require_approval"])
-        self.assertEqual(decision["readable"], "允许读取")
-
-    def test_machine_identity_alone_never_grants_access(self):
-        for subject in ("auto_rule", "agent", "llm", "system"):
-            with self.subTest(subject=subject):
-                decision = self.policy.effective_decision(subject_type=subject, subject_id="agent",
-                                                          capability="promconfig.write")
-                self.assertFalse(decision["allowed"])
-                self.assertEqual(decision["reason"], "trusted_session_context_required")
-
-
 class TestFmtWordTables(unittest.TestCase):
     """P2-3: 词表只留 fmt.py，resolved 统一「已恢复」。"""
 
@@ -159,11 +111,11 @@ class TestFmtWordTables(unittest.TestCase):
         self.assertEqual(ZH_STATUS["open"], "处理中")
         self.assertEqual(ZH_STATUS["closed"], "已关闭")
 
-    def test_qqbot_imports_fmt_tables(self):
-        from ayana import qqbot
+    def test_bot_module_imports_fmt_tables(self):
+        from ayana import wecom_bot
 
-        self.assertIs(qqbot.ZH_STATUS, ZH_STATUS)
-        self.assertIs(qqbot.ZH_STAGE, ZH_STAGE)
+        self.assertIs(wecom_bot.ZH_STATUS, ZH_STATUS)
+        self.assertIs(wecom_bot.ZH_STAGE, ZH_STAGE)
 
     def test_zh_event_in_fmt(self):
         self.assertEqual(ZH_EVENT["incident_opened"], "发现异常")
@@ -200,10 +152,11 @@ class TestConfigSources(unittest.TestCase):
             (Path(__file__).resolve().parents[1] / "config.example.json").read_text(encoding="utf-8")
         )
         self.assertIn("required_checks", example)
-        self.assertIn("prometheus_config", example)
         self.assertIn("alertmanager_webhook_path", example)
-        # Agent 时代的键不再出现在发行示例配置里
-        for gone in ("runbook_rules", "auto_investigate", "agent_mode", "knowledge_dir"):
+        # Agent 时代与已删功能的键不再出现在发行示例配置里
+        for gone in ("runbook_rules", "auto_investigate", "agent_mode", "knowledge_dir",
+                     "prometheus_config", "ws_host", "ws_port", "ws_path", "self_id",
+                     "admin_qq", "node_name"):
             self.assertNotIn(gone, example)
 
     def test_default_alertmanager_path_present(self):

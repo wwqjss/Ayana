@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ayana.auth import AuthService
 from ayana.db import Database
-from ayana.access import AccessControl as Policy
 from ayana.web import SESSION_COOKIE, WebApp
 
 
@@ -66,7 +65,6 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.webapp = WebApp(
             self.db,
             self.auth,
-            Policy(self.db),
             None,
             self.prom,
             static_dir=static,

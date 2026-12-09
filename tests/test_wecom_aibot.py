@@ -303,7 +303,7 @@ class TestChannelsAibot(unittest.TestCase):
             config={"bot_id": "B", "targets": ["t1", "t2"]},
             secret={"bot_id": "B", "secret": "S"},
         )
-        n = Notifier(self.db, default_target="")
+        n = Notifier(self.db)
         n.set_channel_store(self.store)
         n.enqueue_for_event(1, body="evt")
         rows = n.outbox_summary()

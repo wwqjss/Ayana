@@ -17,7 +17,6 @@ from aiohttp import web
 from .auth import AuthError, AuthService
 from .db import Database, now
 from .incidents import IncidentService
-from .access import AccessControl as Policy
 from .prom import PromClient, summarize_probe
 
 log = logging.getLogger("ayana.web")
@@ -87,7 +86,6 @@ class WebApp:
         self,
         db: Database,
         auth: AuthService,
-        policy: Policy,
         incidents: IncidentService,
         prom: PromClient,
         *,
@@ -100,9 +98,7 @@ class WebApp:
         host_monitor=None,
         aibot_manager=None,
         mlog=None,
-        promconfig=None,
         nodewatch=None,
-        exttx=None,
         alertmanager_webhook_path: str = "/hooks/alertmanager",
     ):
         self.db = db
@@ -118,9 +114,7 @@ class WebApp:
         self.host_monitor = host_monitor
         self.aibot_manager = aibot_manager
         self.mlog = mlog
-        self.promconfig = promconfig
         self.nodewatch = nodewatch
-        self.exttx = exttx
         self.alertmanager_webhook_path = alertmanager_webhook_path or "/hooks/alertmanager"
 
     def build(self) -> web.Application:
@@ -158,8 +152,6 @@ class WebApp:
         app.router.add_post("/api/setup/monitor", self.api_setup_monitor_post)
         app.router.add_get("/api/settings/global", self.api_settings_global_get)
         app.router.add_post("/api/settings/global", self.api_settings_global_post)
-        app.router.add_get("/api/settings/about", self.api_settings_about)
-        app.router.add_post("/api/settings/updates/check", self.api_settings_updates_check)
         app.router.add_get("/api/overview", self.api_overview)
         app.router.add_get("/api/assets", self.api_assets)
         app.router.add_get("/api/assets/{asset_id}", self.api_asset_detail)
@@ -207,31 +199,7 @@ class WebApp:
         app.router.add_delete("/api/dashboard/panels/{pid}", self.api_dashboard_remove)
         app.router.add_post("/api/dashboard/preview", self.api_dashboard_preview)
         app.router.add_get("/api/prom/probe", self.api_prom_probe)
-        app.router.add_get("/api/promconfig/overview", self.api_promconfig_overview)
-        app.router.add_get("/api/promconfig/config", self.api_promconfig_config)
-        app.router.add_get("/api/promconfig/targets", self.api_promconfig_targets)
-        app.router.add_post("/api/promconfig/targets", self.api_promconfig_target_add)
-        app.router.add_post("/api/promconfig/targets/update", self.api_promconfig_target_update)
-        app.router.add_post("/api/promconfig/targets/delete", self.api_promconfig_target_delete)
-        app.router.add_post("/api/promconfig/jobs/delete", self.api_promconfig_job_delete)
-        app.router.add_get("/api/promconfig/rules", self.api_promconfig_rules)
-        app.router.add_get("/api/promconfig/rules/templates", self.api_promconfig_rule_templates)
-        app.router.add_post("/api/promconfig/rules/template", self.api_promconfig_rule_apply_template)
-        app.router.add_post("/api/promconfig/rules/update", self.api_promconfig_rule_update)
-        app.router.add_post("/api/promconfig/validate", self.api_promconfig_validate)
-        app.router.add_post("/api/promconfig/rollback", self.api_promconfig_rollback)
         app.router.add_post(self.alertmanager_webhook_path, self.hook_alertmanager)
-        # 外部事务
-        app.router.add_post("/api/ext/report", self.api_ext_report)
-        app.router.add_get("/api/ext/transactions", self.api_ext_transactions)
-        app.router.add_post("/api/ext/transactions", self.api_ext_transaction_create)
-        app.router.add_post("/api/ext/transactions/{tid}/update", self.api_ext_transaction_update)
-        app.router.add_post("/api/ext/transactions/{tid}/enabled", self.api_ext_transaction_enabled)
-        app.router.add_delete("/api/ext/transactions/{tid}", self.api_ext_transaction_delete)
-        app.router.add_post("/api/ext/transactions/{tid}/tokens", self.api_ext_token_issue)
-        app.router.add_post("/api/ext/transactions/{tid}/rotate", self.api_ext_token_rotate)
-        app.router.add_post("/api/ext/tokens/{token_id}/revoke", self.api_ext_token_revoke)
-        app.router.add_get("/api/ext/transactions/{tid}/runs", self.api_ext_runs)
         return app
 
     # ---- auth helpers ----
@@ -911,40 +879,6 @@ class WebApp:
             return None
         return body if isinstance(body, dict) and not set(body) - allowed else None
 
-    @staticmethod
-    def _settings_failure(error: Exception) -> web.Response:
-        messages = {
-            "invalid_prompt_key": "请选择有效的提示词。",
-            "empty_prompt": "提示词不能为空。",
-            "prompt_too_long": "提示词不能超过 20000 个字符。",
-            "invalid_prompt": "提示词包含无效字符。",
-            "invalid_change_note": "变更说明不能超过 300 个字符。",
-            "invalid_version_id": "请选择有效的历史版本。",
-            "version_not_found": "该提示词版本不存在。",
-        }
-        code = str(error) if isinstance(error, ValueError) else "settings_failed"
-        if code not in messages:
-            code = "settings_failed"
-        return _json({"ok": False, "error": code, "message": messages.get(code, "设置操作未完成，请稍后重试。")}, 400 if code in messages else 500)
-
-    async def api_settings_about(self, request: web.Request) -> web.Response:
-        self._require_auth(request)
-        from .settings_admin import PROJECT_URL
-        return _json({"ok": True, "ayana_version": self.version,
-                      "project_url": PROJECT_URL, "update_supported": True,
-                      "update_note": "检查项目正式发布版本，不会安装或执行更新。"})
-
-    async def api_settings_updates_check(self, request: web.Request) -> web.Response:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        body = await self._settings_body(request, set())
-        if body is None:
-            return _json({"ok": False, "error": "bad_request", "message": "请求格式不正确。"}, 400)
-        from .settings_admin import check_update
-        result = await check_update(self.version)
-        self.db.audit("web_user", sess["username"], "settings_update_checked", detail={"result": result.get("result") or result.get("error")}, channel="web")
-        return _json(result)
-
     # ---- business api ----
 
     async def api_overview(self, request: web.Request) -> web.Response:
@@ -1331,10 +1265,7 @@ class WebApp:
         body = await request.json()
         reason = body.get("reason", "人工关闭")
         # P0-04：closed ≠ recovered，不伪造 resolved_at
-        res = self.incidents.close_manual(
-            inc_id, reason, actor=sess["username"],
-            actor_type="web_user", is_admin=bool(sess.get("is_admin")),
-        )
+        res = self.incidents.close_manual(inc_id, reason)
         if not res.get("ok"):
             status = 403 if res.get("error") == "permission_denied" else 404
             return _json({"ok": False, "error": res.get("error", "not_found")}, status)
@@ -2002,194 +1933,6 @@ class WebApp:
         except Exception as e:
             return _json({"ok": False, "error": str(e)}, 502)
 
-    # ---- Prometheus 配置管理（v0.6.x）----
-
-    def _promconfig(self):
-        if not self.promconfig:
-            raise web.HTTPNotFound(text=json.dumps({"error": "promconfig_not_configured"}))
-        return self.promconfig
-
-    def _require_asset(self, asset_id: str) -> dict[str, Any]:
-        """资产必须存在且启用；禁止任意字符串进入执行链。"""
-        asset_id = (asset_id or "").strip()
-        if not asset_id:
-            raise web.HTTPBadRequest(text=json.dumps({"error": "asset_id_required"}))
-        row = self.db.query_one(
-            "SELECT id, display_name, prom_asset, enabled FROM assets WHERE id=?", (asset_id,)
-        )
-        if not row:
-            raise web.HTTPNotFound(text=json.dumps({"error": "asset_not_found"}))
-        if not row["enabled"]:
-            raise web.HTTPForbidden(text=json.dumps({"error": "asset_disabled"}))
-        return dict(row)
-
-    def _account_capability(self, sess: dict, capability: str, asset_id: str = "*", object_id: str = "*") -> dict[str, Any]:
-        """Authenticated viewers read; admins may submit explicit human writes."""
-        from .capabilities import get_capability
-
-        try:
-            cap = get_capability(capability)
-        except KeyError:
-            return {"allowed": False, "require_approval": False, "reason": "unknown_capability"}
-        authenticated = bool(sess and sess.get("username"))
-        allowed = authenticated and (cap.kind == "read" or bool(sess.get("is_admin")))
-        return {"allowed": allowed, "require_approval": False, "auto_allowed": False,
-                "decision": "automatic" if allowed else "forbidden",
-                "reason": "authenticated_console_role" if allowed else "admin_required" if authenticated else "unauthorized",
-                "source": "console_role"}
-
-    def _check_prom_write(self, request: web.Request, *, asset_id: str = "*") -> dict[str, Any]:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        return sess
-
-    def _check_prom_read(self, request: web.Request) -> dict[str, Any]:
-        return self._require_auth(request)
-
-    async def api_promconfig_overview(self, request: web.Request) -> web.Response:
-        self._check_prom_read(request)
-        try:
-            data = await self._promconfig().overview()
-            return _json({"ok": True, **data})
-        except Exception as e:
-            return _json({"ok": False, "error": str(e)}, 502)
-
-    async def api_promconfig_config(self, request: web.Request) -> web.Response:
-        self._check_prom_read(request)
-        try:
-            data = await self._promconfig().read_config()
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": str(e)}, 502)
-
-    async def api_promconfig_targets(self, request: web.Request) -> web.Response:
-        self._check_prom_read(request)
-        try:
-            data = await self._promconfig().list_targets()
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": str(e)}, 502)
-
-    async def api_promconfig_target_add(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().add_target(
-                address=body.get("address") or "",
-                labels=body.get("labels") or {},
-                probe=body.get("probe"),
-                actor=sess["username"],
-            )
-            return _json(data)
-        except Exception as e:
-            from .promconfig import PromConfigError
-
-            code = getattr(e, "code", "error")
-            return _json({"ok": False, "error": code, "detail": str(e)}, 400)
-
-    async def api_promconfig_target_update(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().update_target(
-                address=body.get("address") or "",
-                new_address=body.get("new_address") or None,
-                labels=body.get("labels"),
-                actor=sess["username"],
-            )
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
-
-    async def api_promconfig_target_delete(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().delete_target(
-                address=body.get("address") or "", actor=sess["username"]
-            )
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
-
-    async def api_promconfig_job_delete(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().delete_job(
-                job_name=body.get("job_name") or "", actor=sess["username"]
-            )
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
-
-    async def api_promconfig_rules(self, request: web.Request) -> web.Response:
-        self._check_prom_read(request)
-        try:
-            data = await self._promconfig().read_rules()
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": str(e)}, 502)
-
-    async def api_promconfig_rule_templates(self, request: web.Request) -> web.Response:
-        self._check_prom_read(request)
-        try:
-            return _json({"ok": True, "templates": await self._promconfig().list_templates()})
-        except Exception as e:
-            return _json({"ok": False, "error": str(e)}, 502)
-
-    async def api_promconfig_rule_apply_template(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().apply_template(
-                template_id=body.get("template_id") or "",
-                enabled=bool(body.get("enabled", True)),
-                threshold=body.get("threshold"),
-                duration=body.get("duration"),
-                severity=body.get("severity"),
-                actor=sess["username"],
-            )
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
-
-    async def api_promconfig_rule_update(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().update_rule(
-                file_path=body.get("file_path") or "",
-                alert=body.get("alert") or "",
-                expr=body.get("expr"),
-                duration=body.get("duration"),
-                severity=body.get("severity"),
-                enabled=body.get("enabled"),
-                actor=sess["username"],
-            )
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
-
-    async def api_promconfig_validate(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        try:
-            data = await self._promconfig().validate_and_reload(actor=sess["username"])
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": str(e)}, 502)
-
-    async def api_promconfig_rollback(self, request: web.Request) -> web.Response:
-        sess = self._check_prom_write(request)
-        body = await request.json()
-        try:
-            data = await self._promconfig().rollback_last(
-                path=body.get("path") or "", actor=sess["username"]
-            )
-            return _json(data)
-        except Exception as e:
-            return _json({"ok": False, "error": getattr(e, "code", "error"), "detail": str(e)}, 400)
-
     # ---- alertmanager ----
 
     async def hook_alertmanager(self, request: web.Request) -> web.Response:
@@ -2209,170 +1952,3 @@ class WebApp:
             return _json({"ok": False, "error": str(e)}, 400)
         # 接收成功以 DB 为准；QQ 失败不改变接收事实
         return _json({"ok": True, **res})
-
-    # ---- 外部事务 ----
-
-    def _ext(self):
-        if not self.exttx:
-            raise web.HTTPNotFound(text=json.dumps({"error": "exttx_disabled"}))
-        return self.exttx
-
-    async def api_ext_report(self, request: web.Request) -> web.Response:
-        """外部上报入口：独立 Token，无会话权限。"""
-        from .exttx import ExtTxError
-
-        svc = self._ext()
-        auth = request.headers.get("Authorization", "")
-        raw = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not raw:
-            raw = request.headers.get("X-Ext-Token", "").strip()
-        try:
-            who = svc.authenticate_token(raw)
-        except ExtTxError as e:
-            return _json({"ok": False, "error": e.code}, 401)
-        try:
-            body = await request.json()
-        except Exception:
-            return _json({"ok": False, "error": "bad_json"}, 400)
-        if not isinstance(body, dict):
-            return _json({"ok": False, "error": "bad_json"}, 400)
-        body_key = str(body.get("event_key") or "").strip()
-        if body_key and body_key != who["event_key"]:
-            self.db.audit(
-                "ext_token", who["token_id"], "ext_report_denied",
-                detail={"event_key": body_key[:40], "hint": who.get("token_hint", "")},
-            )
-            return _json({"ok": False, "error": "event_key_mismatch"}, 403)
-        try:
-            res = svc.report(
-                body,
-                token_hint=who.get("token_hint", ""),
-                received_at=now(),
-            )
-        except ExtTxError as e:
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, 400)
-        return _json(res)
-
-    async def api_ext_transactions(self, request: web.Request) -> web.Response:
-        self._require_auth(request)
-        return _json({"ok": True, "transactions": self._ext().list_transactions()})
-
-    async def api_ext_transaction_create(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            body = {}
-        try:
-            tx = self._ext().create_transaction(body, actor=sess.get("username", ""))
-        except ExtTxError as e:
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, 400)
-        return _json({"ok": True, "transaction": tx})
-
-    async def api_ext_transaction_update(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            body = {}
-        try:
-            tx = self._ext().update_transaction(
-                request.match_info["tid"], body, actor=sess.get("username", "")
-            )
-        except ExtTxError as e:
-            code = 404 if e.code == "not_found" else 400
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, code)
-        return _json({"ok": True, "transaction": tx})
-
-    async def api_ext_transaction_enabled(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            body = {}
-        try:
-            tx = self._ext().set_enabled(
-                request.match_info["tid"],
-                bool(body.get("enabled", True)),
-                actor=sess.get("username", ""),
-            )
-        except ExtTxError as e:
-            code = 404 if e.code == "not_found" else 400
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, code)
-        return _json({"ok": True, "transaction": tx})
-
-    async def api_ext_transaction_delete(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        try:
-            res = self._ext().delete_transaction(
-                request.match_info["tid"], actor=sess.get("username", "")
-            )
-        except ExtTxError as e:
-            code = 404 if e.code == "not_found" else 400
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, code)
-        return _json(res)
-
-    async def api_ext_token_issue(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        try:
-            res = self._ext().issue_token(
-                request.match_info["tid"], actor=sess.get("username", "")
-            )
-        except ExtTxError as e:
-            code = 404 if e.code == "not_found" else 400
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, code)
-        return _json(res)
-
-    async def api_ext_token_rotate(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            body = {}
-        old_id = str(body.get("old_token_id") or "").strip()
-        try:
-            res = self._ext().rotate_token(
-                request.match_info["tid"], old_id, actor=sess.get("username", "")
-            )
-        except ExtTxError as e:
-            code = 404 if e.code == "not_found" else 400
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, code)
-        return _json(res)
-
-    async def api_ext_token_revoke(self, request: web.Request) -> web.Response:
-        from .exttx import ExtTxError
-
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        try:
-            res = self._ext().revoke_token(
-                request.match_info["token_id"], actor=sess.get("username", "")
-            )
-        except ExtTxError as e:
-            code = 404 if e.code == "not_found" else 400
-            return _json({"ok": False, "error": e.code, "detail": e.detail}, code)
-        return _json(res)
-
-    async def api_ext_runs(self, request: web.Request) -> web.Response:
-        self._require_auth(request)
-        q = request.rel_url.query
-        try:
-            limit = int(q.get("limit", "50"))
-        except ValueError:
-            limit = 50
-        runs = self._ext().list_runs(request.match_info["tid"], limit=limit)
-        return _json({"ok": True, "runs": runs})

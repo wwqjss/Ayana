@@ -3,14 +3,13 @@
 - 到期用 `next_try_at` 在 SQL 层筛选，无固定扫描预算
 - 补偿以真实生命周期事件为源（incident_opened/reopened/resolved、verified_recovered）
 - 多渠道：同一事件对每个启用渠道各建一条 outbox，状态/重试独立
-- 空目标重试时补填当前默认目标并审计
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from .db import Database, new_id, now
 
@@ -31,20 +30,12 @@ LIFECYCLE_TYPES = (
 
 
 class Notifier:
-    def __init__(self, db: Database, default_target: str = ""):
+    def __init__(self, db: Database):
         self.db = db
-        self.default_target = default_target
-        self._sender: Callable[[str, str], Awaitable[bool]] | None = None
         self._channels: Any = None  # ChannelStore | None
-
-    def set_sender(self, sender: Callable[[str, str], Awaitable[bool]]) -> None:
-        self._sender = sender
 
     def set_channel_store(self, store: Any) -> None:
         self._channels = store
-
-    def set_default_target(self, target: str) -> None:
-        self.default_target = target
 
     def _insert_outbox(
         self,
@@ -93,12 +84,11 @@ class Notifier:
         dedup_key: str,
         target: str,
         body: str,
-        channel: str = "qq",
+        channel: str = "",
         channel_id: str = "",
     ) -> bool:
         # 显式指定渠道：单路插入（nodewatch / 测试）
         if channel_id:
-            target = target or (self.default_target if channel == "qq" else "")
             return self._insert_outbox(
                 dedup_key=dedup_key,
                 target=target,
@@ -106,15 +96,13 @@ class Notifier:
                 channel=channel,
                 channel_id=channel_id,
             )
-        # 未指定渠道：只扇出到启用渠道；没有就留在 Ayana（不回落 QQ）
+        # 未指定渠道：只扇出到启用渠道；没有就留在 Ayana
         routes = self._event_routes()
         if not routes:
             return False
         any_ok = False
         for route in routes:
-            tgt = route["target"] or target or (
-                self.default_target if route["channel"] == "qq" else ""
-            )
+            tgt = route["target"] or target
             ok = self._insert_outbox(
                 dedup_key=f"{dedup_key}{route['suffix']}",
                 target=tgt,
@@ -143,8 +131,6 @@ class Notifier:
                 t0 = str(ch.get("target") or "")
                 if t0:
                     targets = [t0]
-            if not targets and ch.get("kind") == "qq":
-                targets = [self.default_target] if self.default_target else [""]
             if not targets:
                 targets = [""]
             for tgt in targets:
@@ -204,9 +190,6 @@ class Notifier:
                               or float(route.get("created_at") or 0) <= float(event["at"]))
                           and (route["channel_id"] not in single_target_channels
                                or route["target"] in old_targets[route["channel_id"]])]
-                legacy_default = [row for row in legacy if not row["channel_id"]]
-                if not any(route["channel_id"] for route in routes) and legacy_default:
-                    routes = [{"suffix": "", "target": legacy_default[0]["target"], "channel": "qq", "channel_id": ""}]
             plan = [{key: route[key] for key in ("suffix", "target", "channel", "channel_id")}
                     for route in routes]
             # 无启用渠道时不落快照：事件留在 Ayana，待配置渠道后由补偿再派发
@@ -349,19 +332,10 @@ class Notifier:
                 return await self._channels.send(channel_id, body, target=target)
             except Exception as e:
                 return False, f"unknown:{str(e)[:160]}"
-        # 遗留单通道：QQ sender
-        if not self._sender:
-            return False, "no_sender"
-        if not target:
-            return False, "missing_target"
-        try:
-            ok = await self._sender(target, body)
-        except Exception as e:
-            return False, str(e)[:200]
-        return (True, "") if ok else (False, "send_failed")
+        return False, "no_channel"
 
     async def flush(self, limit: int = 20) -> int:
-        if not self._sender and not self._channels:
+        if not self._channels:
             return 0
         self.mark_failed_exhausted()
         rows = self.db.query(
@@ -387,9 +361,9 @@ class Notifier:
                     self.db.execute("UPDATE notification_outbox SET state='cancelled',last_error='obsolete_request'"
                                     " WHERE id=? AND state='pending'", (rid,))
                     continue
-            target = d.get("target") or self.default_target
+            target = d.get("target") or ""
             channel_id = str(d.get("channel_id") or "")
-            # 渠道自身有 target/url 时可为空 target；仅遗留 QQ 需要补默认
+            # 渠道自身有 target/url 时可为空 target；无渠道的遗留行补不了目标
             if not target and not channel_id:
                 self.db.execute(
                     "UPDATE notification_outbox SET tries=tries+1, last_try_at=?, next_try_at=?,"
@@ -397,8 +371,6 @@ class Notifier:
                     (now(), now() + self._next_try_delay(int(d.get("tries") or 0) + 1), rid),
                 )
                 continue
-            if not target:
-                target = d.get("target") or ""
             ok, err = await self._deliver(d)
             if ok:
                 self.db.execute(
@@ -441,7 +413,7 @@ class Notifier:
         )
 
     def retry_failed(self, outbox_id: str = "") -> int:
-        """失败重试：空目标补填当前默认目标；记审计。"""
+        """失败重试；无渠道无目标的遗留行无法补目标，记审计后跳过。"""
         if outbox_id:
             rows = self.db.query(
                 "SELECT * FROM notification_outbox WHERE id=? AND state='failed'", (outbox_id,)
@@ -454,8 +426,6 @@ class Notifier:
         for r in rows:
             d = dict(r)
             target = d.get("target") or ""
-            if not target and self.default_target:
-                target = self.default_target
             channel_id = str(d.get("channel_id") or "")
             if not target and not channel_id:
                 self.db.execute(

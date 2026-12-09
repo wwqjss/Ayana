@@ -14,8 +14,7 @@ from ayana.config import load_config, write_secrets_template
 from ayana.db import Database, now
 from ayana.incidents import IncidentService
 from ayana.notify import Notifier
-from ayana.access import AccessControl as Policy
-from ayana.qqbot import QQBot
+from ayana.wecom_bot import WeComBot
 from ayana.web import WebApp, web
 
 
@@ -25,7 +24,6 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
         self.db = Database(Path(self.tmp.name) / "test.db")
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.close)
-        self.policy = Policy(self.db)
         self.incidents = IncidentService(self.db)
         for aid in ("a", "b"):
             self.db.execute("INSERT INTO assets(id,display_name,read_alias,write_alias,created_at,updated_at) VALUES(?,?,?,?,?,?)",
@@ -35,7 +33,7 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
         self.sess = {"username": "reader", "is_admin": False}
         actions = SimpleNamespace(get_action=lambda aid: {"id": aid, "asset_id": "b"}, list_actions=lambda **kw: [])
         prom = SimpleNamespace(targets=self.empty_targets)
-        self.app = WebApp(self.db, None, self.policy, self.incidents, prom,
+        self.app = WebApp(self.db, None, self.incidents, prom,
                           static_dir=Path(self.tmp.name))
         self.app._require_auth = lambda req: self.sess
         self.app._check_csrf = lambda *args: None
@@ -74,13 +72,16 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(data["health_ratio"]["ratio"])
         self.assertEqual(data["health_ratio"]["color"], "dim")
 
-    def test_unrecognized_message_identities_cannot_read_incidents(self):
-        bot = QQBot.__new__(QQBot)
-        bot.db, bot.policy, bot.incidents = self.db, self.policy, self.incidents
+    async def test_unrecognized_message_identities_cannot_read_incidents(self):
+        bot = WeComBot.__new__(WeComBot)
+        bot.db, bot.incidents = self.db, self.incidents
+        bot.admin_wecom_users = frozenset()
+        bot.channel_store = None
         for actor_type in ("qq_user", "wecom_user"):
-            self.assertNotIn("secret-a", bot._incident_text("inc-a", actor_type, "unknown"))
-            self.assertNotIn("secret-b", bot._incident_text("inc-b", actor_type, "unknown"))
-            self.assertNotIn("secret-a", bot._status_text(actor_type, "unknown"))
+            reply = await bot.dispatch("/alert", user_id="unknown", actor_type=actor_type)
+            self.assertNotIn("secret-a", reply)
+            self.assertNotIn("secret-b", reply)
+            self.assertIn("目标不可用", reply)
 
 
     def routes(self):

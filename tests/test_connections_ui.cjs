@@ -81,7 +81,7 @@ function environment(reply, options = {}) {
     fmtTime: (time) => "时间 " + time,
   });
   const cut = (start, end) => { const a = source.indexOf(start), b = source.indexOf(end, a); assert.ok(a >= 0 && b > a, start); return source.slice(a, b); };
-  for (const [start, end] of [["function emptyState(", "async function api("], ["function currentTabFromHash(", "async function boot("], ["function fillSelect(", "async function refreshTab("], ["function openDrawer(", "/* ---- modal ---- */"], ["/* ---- 节点守望配对 ---- */", "/* ---- 外部事务 ---- */"], ["async function loadNotifyChannels(", "async function loadNotifyOutbox("]]) vm.runInContext(cut(start, end), context);
+  for (const [start, end] of [["function emptyState(", "async function api("], ["function currentTabFromHash(", "async function boot("], ["function fillSelect(", "async function refreshTab("], ["function openDrawer(", "/* ---- modal ---- */"], ["/* ---- 节点守望配对 ---- */", "/* ---- init ---- */"], ["async function loadNotifyChannels(", "async function loadNotifyOutbox("]]) vm.runInContext(cut(start, end), context);
   return { nodes, calls, opened, confirmations, state, location, events, run: (code) => vm.runInContext(code, context) };
 }
 

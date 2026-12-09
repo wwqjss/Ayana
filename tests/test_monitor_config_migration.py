@@ -1,4 +1,4 @@
-"""KANATA 升级兼容：required_checks 走配置；通用验证能力保留。"""
+"""required_checks 走配置注入。"""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ayana import health, verify_profiles
+from ayana import health
 from ayana.business import prometheus_checks
 
 
@@ -64,31 +64,6 @@ class ConfigInjectionTests(unittest.TestCase):
         self.assertEqual(items[0]["name"], "web")
         self.assertTrue(items[0]["required"])
         self.assertEqual(items[0]["source"], "prometheus")
-
-
-class GenericCapabilityTests(unittest.TestCase):
-    def test_service_restart_has_generic_profile(self):
-        p = verify_profiles.profile_for_action(
-            capability="service.restart", asset_id="any-host", object_id="any-svc"
-        )
-        self.assertIsNotNone(p)
-        self.assertEqual(p.id, "svc.recover")
-        self.assertEqual(p.expect, "up")
-
-    def test_service_stop_profile(self):
-        p = verify_profiles.profile_for_action(capability="service.stop")
-        self.assertEqual(p.id, "svc.stop")
-
-    def test_unknown_capability_still_blocked(self):
-        self.assertIsNone(
-            verify_profiles.profile_for_action(capability="shell.interactive")
-        )
-
-    def test_no_personal_asset_in_profiles(self):
-        for prof in verify_profiles.PROFILES.values():
-            blob = (prof.id + prof.name + str(prof.checks)).lower()
-            for tok in ("nerv", "sora", "kanata", "frps", "hysteria"):
-                self.assertNotIn(tok, blob)
 
 
 if __name__ == "__main__":

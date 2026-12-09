@@ -376,14 +376,6 @@ test("disabling OTP preserves password whitespace and adopts the new CSRF", asyn
 });
 
 
-test("update checks only query the server and never install or open external content automatically", async () => {
-  const env=environment(call=>call.url==="/api/settings/updates/check"?{ok:true,result:"available",update_available:true,message:"发现新版本",latest_version:"v0.9.0"}:undefined);
-  await env.run("openSettings('about')");assert.equal(env.calls.filter(call=>call.url.includes("updates/check")).length,0);
-  await env.button("检查更新","settings-actions").click();
-  const mutations=env.calls.filter(call=>call.method!=="GET");assert.equal(mutations.length,1);assert.equal(mutations[0].url,"/api/settings/updates/check");
-  assert.deepEqual(mutations[0].body,{});assert.equal(env.opened.length,0);assert.ok(env.node("settings-update-result").textContent.includes("发现新版本"));
-});
-
 test("an untrusted project URL cannot become an external project link", async () => {
   const env=environment(call=>call.url==="/api/settings/about"?{ok:true,ayana_version:"0.8.0",mimocode_version:"0.1.15",project_url:"javascript:alert('bad')"}:undefined);
   await env.run("openSettings('about')");

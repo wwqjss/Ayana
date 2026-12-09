@@ -52,12 +52,12 @@ class TestMessageLog(unittest.TestCase):
 
     def test_outbox_not_duplicated(self):
         self.store.create(
-            name="qq",
-            kind="qq",
-            config={"target": "user:1"},
+            name="wecom",
+            kind="wecom",
+            secret={"webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K1"},
             enabled=True,
         )
-        n = Notifier(self.db, default_target="user:1")
+        n = Notifier(self.db)
         n.set_channel_store(self.store)
         n.enqueue_for_event(1, body="hello notify")
         rows = self.mlog.list_messages(direction="out")
@@ -89,8 +89,8 @@ class TestMessageLog(unittest.TestCase):
     def test_test_send_logged(self):
         async def run():
             self.store.create(
-                name="hook", kind="webhook",
-                config={"url": "https://e.com/x"},
+                name="hook", kind="wecom",
+                secret={"webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K2"},
             )
             # 不真发网，打桩
             async def fake_send(cid, body, target=""):

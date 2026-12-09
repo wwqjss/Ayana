@@ -126,10 +126,6 @@
           <span>资源</span>
         </button>
         <div class="nav-group-label">记录与管理</div>
-        <button data-tab="external" class="tab" type="button" title="外部任务">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 3-3 3m6 0h4"/></svg>
-          <span>外部任务</span>
-        </button>
         <button data-tab="audit" class="tab" type="button" title="审计">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7 3.5h10a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg>
           <span>审计</span>
@@ -206,46 +202,11 @@
           <div id="incidents-list"></div>
         </div>
       </section>
-      <section id="tab-external" class="tab-panel hidden">
-        <div id="external-content">
-          <div class="card">
-            <h2>外部任务</h2>
-            <p class="muted small">查看备份、证书续期和外部脚本的执行与上报情况。异常会关联到事件。</p>
-            <div class="row-actions" style="margin-bottom:12px">
-              <button class="btn primary" id="ext-tx-create-btn" type="button">接入任务</button>
-              <button class="btn" id="ext-tx-refresh" type="button">刷新</button>
-            </div>
-            <div id="ext-tx-list"></div>
-          </div>
-          <div class="card hidden" id="ext-tx-detail-card">
-            <div class="row-actions" style="margin-bottom:8px">
-              <button class="btn small" id="ext-tx-back" type="button">返回列表</button>
-            </div>
-            <div id="ext-tx-detail"></div>
-          </div>
-          <div class="card hidden" id="ext-tx-form-card">
-            <h2 id="ext-tx-form-title">接入外部任务</h2>
-            <div id="ext-tx-form"></div>
-          </div>
-          <div class="card">
-            <details>
-              <summary>API 接入说明</summary>
-              <p class="muted small">在事务详情中生成 Token 后，用以下方式上报。Token 只能上报对应事务，不具备管理权限。</p>
-              <pre id="ext-api-sample" style="background:var(--bg2,#1c1f26);padding:12px;border-radius:8px;overflow:auto;font-size:12px"></pre>
-            </details>
-          </div>
-        </div>
-
-      </section>
-
-
-
       <section id="tab-monitor" class="tab-panel hidden">
 
         <div class="subnav" id="monitor-subnav">
           <button data-sub="metrics" class="subtab active">资源状态</button>
           <button data-sub="hosts" class="subtab">连接</button>
-          <button data-sub="prom" class="subtab">高级：Prometheus / 规则</button>
         </div>
 
         <div id="monitor-sub-metrics" class="subpanel">
@@ -338,71 +299,11 @@
         </div>
         </div>
 
-        <div id="monitor-sub-prom" class="subpanel hidden">
-        <div class="card">
-          <div class="form-row" style="margin-top:0;justify-content:space-between">
-            <div>
-              <h2 style="margin:0">Prometheus</h2>
-              <p class="muted small" id="promconfig-status" style="margin:4px 0 0">加载中...</p>
-            </div>
-            <div>
-              <button class="btn" id="promconfig-refresh" type="button">刷新</button>
-              <button class="btn" id="promconfig-validate" type="button">应用变更</button>
-            </div>
-          </div>
-          <details class="pc-adv">
-            <summary>高级：校验 / 回滚 / 原文</summary>
-            <div class="form-row">
-              <button class="btn" id="promconfig-rollback" type="button">回滚最近备份</button>
-            </div>
-            <pre id="promconfig-raw" class="code-block"></pre>
-          </details>
-        </div>
-
-        <div class="card">
-          <h2>正在监控</h2>
-          <div class="form-row">
-            <input id="pc-target-addr" placeholder="地址，如 10.0.0.5:9100" style="min-width:220px">
-            <input id="pc-target-asset" placeholder="资产 id，如 web-01">
-            <label class="small" style="display:flex;align-items:center;gap:4px">
-              <input type="checkbox" id="pc-target-probe"> HTTP 探测
-            </label>
-            <button class="btn primary" id="pc-target-add" type="button">添加</button>
-          </div>
-          <div class="form-row" id="pc-probe-fields" hidden>
-            <input id="pc-target-exporter" placeholder="blackbox 地址，如 10.0.0.5:9115">
-            <input id="pc-target-module" placeholder="探测模块，默认 http_2xx">
-            <input id="pc-target-job" placeholder="任务名（可选，留空自动生成）">
-          </div>
-          <div id="promconfig-targets"></div>
-        </div>
-
-        <div class="card">
-          <h2>告警开关</h2>
-          <div id="promconfig-templates"></div>
-          <details class="pc-adv" style="margin-top:8px">
-            <summary>已启用规则（<span id="pc-rules-count">0</span>）</summary>
-            <div id="promconfig-rules"></div>
-          </details>
-        </div>
-        </div>
-
       </section>
 
 
 
 
-      <!-- 业务检查已并入 资源 → 业务监控；保留空锚点兼容旧 hash -->
-      <section id="tab-checks" class="tab-panel hidden"></section>
-
-      <!-- promconfig / messages 已并入 资源 / 通知；保留空锚点兼容旧 hash -->
-      <section id="tab-promconfig" class="tab-panel hidden"></section>
-      <section id="tab-messages" class="tab-panel hidden"></section>
-
-
-
-      <!-- 连接已并入 资源 → 连接；保留空锚点兼容旧 hash -->
-      <section id="tab-connections" class="tab-panel hidden"></section>
 
 
 

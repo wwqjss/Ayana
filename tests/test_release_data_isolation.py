@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ayana import business, health, verify_profiles
+from ayana import business, health
 from ayana.db import Database
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,12 +32,6 @@ class ReleaseDataIsolationTests(unittest.TestCase):
 
     def test_required_checks_empty(self):
         self.assertEqual(health.REQUIRED_CHECKS, {})
-
-    def test_no_nerv_specific_verify_profile(self):
-        for prof in verify_profiles.PROFILES.values():
-            blob = (prof.id + prof.name + str(prof.checks)).lower()
-            for tok in ("nerv", "frps", "sora", "hysteria"):
-                self.assertNotIn(tok, blob, f"profile {prof.id} leaks {tok}")
 
     def test_no_default_assets_seeded(self):
         import ast
