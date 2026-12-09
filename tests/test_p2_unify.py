@@ -1,4 +1,4 @@
-﻿"""P2 统一改造回归：词表 / series_key / host_health_view / policy / 配置。"""
+"""P2 统一改造回归：词表 / series_key / host_health_view / policy / 配置。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ayana.business import host_health_view
 from ayana.db import Database, now
-from ayana.fmt import ZH_EVENT, ZH_STAGE, ZH_STATE, ZH_STATUS
+from ayana.fmt import ZH_EVENT, ZH_STAGE, ZH_STATUS
 from ayana.health import sample_state
 from ayana.access import AccessControl as Policy
 from ayana.prom import series_key, summarize_probe
@@ -83,7 +83,6 @@ class TestHostHealthView(unittest.TestCase):
         ]
         view = host_health_view(
             prom_items=prom_items,
-            native_states=["ok"],
             metric_state="ok",
             firing_severities=["warning"],
         )
@@ -91,8 +90,8 @@ class TestHostHealthView(unittest.TestCase):
         self.assertEqual(view["health"]["coverage"], "required 1")
         self.assertEqual(view["health"]["objects"][0]["state"], "healthy")
         self.assertEqual(view["health_dot"]["state"], "bad")  # fail check + warning→warn, fail wins
-        self.assertEqual(view["business_summary"]["total"], 3)
-        self.assertEqual(view["business_summary"]["healthy"], 2)
+        self.assertEqual(view["business_summary"]["total"], 2)
+        self.assertEqual(view["business_summary"]["healthy"], 1)
         self.assertEqual(view["business_summary"]["failed"], 1)
         self.assertEqual(view["firing"], ["warning"])
 
@@ -123,13 +122,13 @@ class TestPolicyUnifiedEvaluation(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_check_and_display_match_for_human_write(self):
-        args = dict(subject_type="web_user", subject_id="admin", capability="service.restart",
+        args = dict(subject_type="web_user", subject_id="admin", capability="promconfig.write",
                     asset_id="a1", object_id="o1")
         self.assertEqual(self.policy.check(**args), self.policy.effective_decision(**args))
         self.assertEqual(self.policy.check(**args)["decision"], "approval_required")
 
     def test_auto_write_requires_trusted_session_in_both_views(self):
-        args = dict(subject_type="web_user", subject_id="admin", capability="service.restart", auto=True)
+        args = dict(subject_type="web_user", subject_id="admin", capability="promconfig.write", auto=True)
         checked = self.policy.check(**args)
         self.assertEqual(checked, self.policy.effective_decision(**args))
         self.assertFalse(checked["allowed"])
@@ -147,7 +146,7 @@ class TestPolicyUnifiedEvaluation(unittest.TestCase):
         for subject in ("auto_rule", "agent", "llm", "system"):
             with self.subTest(subject=subject):
                 decision = self.policy.effective_decision(subject_type=subject, subject_id="agent",
-                                                          capability="service.restart")
+                                                          capability="promconfig.write")
                 self.assertFalse(decision["allowed"])
                 self.assertEqual(decision["reason"], "trusted_session_context_required")
 
@@ -165,52 +164,11 @@ class TestFmtWordTables(unittest.TestCase):
 
         self.assertIs(qqbot.ZH_STATUS, ZH_STATUS)
         self.assertIs(qqbot.ZH_STAGE, ZH_STAGE)
-        self.assertIs(qqbot.ZH_STATE, ZH_STATE)
 
     def test_zh_event_in_fmt(self):
         self.assertEqual(ZH_EVENT["incident_opened"], "发现异常")
         self.assertEqual(ZH_EVENT["check_failed"], "检查失败")
         self.assertEqual(ZH_EVENT["incident_resolved"], "事件解决")
-
-
-class TestChecksMultiChannelNotify(unittest.TestCase):
-    """P2-3: checks 通知走 enqueue_for_event 多渠道。"""
-
-    def test_raise_alert_uses_enqueue_for_event(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        db = Database(Path(tmp.name) / "t.db")
-        self.addCleanup(db.close)
-        t = time.time()
-        db.execute(
-            "INSERT INTO assets(id, display_name, read_alias, write_alias, created_at, updated_at)"
-            " VALUES('a1','A','a1','a1',?,?)",
-            (t, t),
-        )
-        from ayana.checks import CheckService
-
-        notified = []
-
-        class FakeNotifier:
-            def enqueue_for_event(self, ev_id, *, body, typ=""):
-                notified.append({"ev_id": ev_id, "body": body, "typ": typ})
-                return True
-
-            def enqueue(self, **kw):
-                raise AssertionError("checks 不应再硬编码 enqueue(channel=qq)")
-
-        svc = CheckService(db, transport=MagicMock())
-        svc.notifier = FakeNotifier()
-        svc.incidents = None
-        check = {
-            "id": "chk1", "asset_id": "a1", "kind": "port", "name": "web",
-            "severity": "warning", "fail_threshold": 1, "params": {}, "expect": {},
-        }
-        asyncio.run(svc._raise_alert(check, detail="down", streak=1))
-        self.assertTrue(notified, "check_failed 应走 enqueue_for_event")
-        self.assertEqual(notified[0]["typ"], "check_failed")
-        rows = db.query("SELECT type FROM events WHERE type='check_failed'")
-        self.assertTrue(rows)
 
 
 class TestConfigSources(unittest.TestCase):
@@ -242,9 +200,11 @@ class TestConfigSources(unittest.TestCase):
             (Path(__file__).resolve().parents[1] / "config.example.json").read_text(encoding="utf-8")
         )
         self.assertIn("required_checks", example)
-        self.assertIn("runbook_rules", example)
         self.assertIn("prometheus_config", example)
         self.assertIn("alertmanager_webhook_path", example)
+        # Agent 时代的键不再出现在发行示例配置里
+        for gone in ("runbook_rules", "auto_investigate", "agent_mode", "knowledge_dir"):
+            self.assertNotIn(gone, example)
 
     def test_default_alertmanager_path_present(self):
         from ayana.config import DEFAULTS

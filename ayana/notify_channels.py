@@ -17,7 +17,72 @@ from typing import Any
 
 from .db import Database, new_id, now
 from .messagelog import platform_of_kind
-from .transport import is_blocked_ssrf_host
+
+# SSRF / 元数据 / 本机探测黑名单（host 名或 IP 字面量）
+_SSRF_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.google.internal",
+        "instance-data",
+    }
+)
+_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:\-_]{0,252}$")
+
+
+def _normalize_host_ip(host: str) -> str | None:
+    """规范化主机为 IP 字符串；无法解析为 IP 则返回 None。"""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return None
+    try:
+        import ipaddress
+
+        addr = ipaddress.ip_address(h)
+        # IPv4-mapped IPv6 → IPv4
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(addr)
+    except ValueError:
+        return None
+
+
+def is_blocked_ssrf_host(host: str, *, allow_loopback: bool = False, purpose: str = "webhook") -> bool:
+    """环回 / 链路本地（含 169.254.169.254）/ 元数据主机名拒绝。
+
+    allow_loopback=True：允许 127.0.0.1/::1。
+    purpose=webhook：额外拒绝 .local 等 mDNS 名。
+    """
+    raw = (host or "").strip().lower().strip("[]")
+    if not raw:
+        return True
+    if raw in _SSRF_BLOCKED_HOSTNAMES:
+        return True
+    if raw.endswith(".localhost"):
+        return not allow_loopback
+    if purpose == "webhook" and raw.endswith(".local"):
+        return True
+    ip = _normalize_host_ip(raw)
+    if ip is not None:
+        import ipaddress
+
+        addr = ipaddress.ip_address(ip)
+        if addr.is_loopback:
+            return not allow_loopback
+        if addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+            return True
+        # link-local (含 169.254.x.x 与 fe80::/10)
+        if addr.is_link_local:
+            return True
+        # 云元数据
+        if ip in {"169.254.169.254", "fd00:ec2::254"}:
+            return True
+        return False
+    # 非 IP：语法校验
+    if not _HOST_RE.match(host.strip()) and not raw.endswith(".local"):
+        return True
+    return False
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -947,6 +1012,12 @@ class ChannelStore:
             ws_url = str(cfg.get("ws_url") or "")
         except Exception:
             ws_url = ""
+        chat_type = 0
+        for t in self.list_seen_targets(channel_id):
+            if str(t.get("target_id") or "").strip() == chatid:
+                ct = str(t.get("chattype") or "").strip().lower()
+                chat_type = 1 if ct == "single" else (2 if ct == "group" else 0)
+                break
         try:
             await self._aibot_manager.ensure(
                 channel_id, bot_id=bot_id, secret=secret, ws_url=ws_url
@@ -954,7 +1025,7 @@ class ChannelStore:
         except Exception as e:
             # ensure 只建立连接和认证，此处尚未调用发送业务消息。
             return False, f"ensure_failed:{str(e)[:80]}"
-        return await self._aibot_manager.send_text(channel_id, chatid, body)
+        return await self._aibot_manager.send_text(channel_id, chatid, body, chat_type=chat_type)
 
     async def _send_wecom(self, sec: dict, body: str) -> tuple[bool, str]:
         """企业微信群机器人：POST {"msgtype":"text","text":{"content":"..."}}。"""
@@ -1104,6 +1175,8 @@ class ChannelStore:
                 e = e.lstrip(":")
             if e == "missing_target":
                 return "缺少推送目标"
+            if e.startswith("send_846607"):
+                return "推送受限：请先在该会话中给机器人发一条消息（企业微信要求用户先发消息后才能主动推送），再重试"
             if e.startswith("unknown:"):
                 return "结果不确定(" + e.split(":", 1)[1] + ")"
             return e

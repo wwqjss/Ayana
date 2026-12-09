@@ -1,16 +1,17 @@
-"""HTTP probe registration: real config writes, rollback and MCP authority gates."""
+"""HTTP probe registration: real config writes and rollback."""
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from ayana.access import AccessControl
+from ayana.auth import AuthService
 from ayana.db import Database
-from ayana.duty_session import DutySessionManager
-from ayana.incidents import IncidentService
-from ayana.mcp_tools import McpToolError, OpsContext, OpsTools, TOOL_SPECS
 from ayana.promconfig import LocalConfigFS, PromConfigError, PromConfigService, parse_simple_yaml
-from ayana.session_bridge import SessionBridge
+from ayana.web import SESSION_COOKIE, WebApp
 
 
 BASE = """# hand-written config and comments must remain byte-for-byte
@@ -223,59 +224,76 @@ remote_write:""")
         self.assertEqual({j["job_name"] for j in jobs}, {"prometheus", "romi-nginx-blackbox", "other-probe"})
 
 
-class ProbeMcpTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.db = Database(Path(self.tmp.name) / "test.db")
-        self.duty = DutySessionManager(self.db)
-        self.sid = self.duty.create(origin="auto")["session_id"]
-        self.duty.set_runtime_state(self.sid, "idle")
-        self.db.execute("UPDATE duty_sessions SET remote_session_id='ses_probe' WHERE id=?", (self.sid,))
-        self.pc = type("Prom", (), {})()
-        self.pc.add_target = AsyncMock(return_value={"ok": True})
-        self.bridge = SessionBridge(self.db, duty=self.duty)
-        ctx = OpsContext(None, None, IncidentService(self.db), None, db=self.db, promconfig=self.pc,
-                         session_bridge=self.bridge, managed_context=True)
-        self.tools = OpsTools(ctx)
-        self.meta = {"sessionId": "ses_probe", "turnId": "turn_probe", "actorId": "main"}
-        self.args = {"address": URL, "labels": LABELS, "probe": PROBE}
+class ProbeWebApiTests(unittest.IsolatedAsyncioTestCase):
+    """POST /api/promconfig/targets 透传 probe 参数（界面上加域名的通道）。"""
 
-    def tearDown(self):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = Database(Path(self.tmp.name) / "web.db")
+        self.fs = LocalConfigFS(Path(self.tmp.name) / "prom")
+        self.svc = PromConfigService(self.db, self.fs, require_promtool=False)
+        self.svc._try_reload = AsyncMock(return_value={"ok": True})
+        await self.fs.write_text("prometheus.yml", BASE)
+        self.auth = AuthService(self.db, pepper="test", session_ttl=3600, max_failed=5, lockout=60)
+        self.auth.create_user("admin", "test-password", is_admin=True)
+        self.login = self.auth.login("admin", "test-password")
+        self.app = WebApp(self.db, self.auth, AccessControl(self.db), None, None,
+                          static_dir=Path(self.tmp.name), promconfig=self.svc)
+
+    async def asyncTearDown(self):
         self.db.close()
         self.tmp.cleanup()
 
-    async def test_probe_is_visible_in_schema(self):
-        spec = next(s for s in TOOL_SPECS if s["name"] == "config.prom_target_add")
-        self.assertIn("probe", spec["inputSchema"]["properties"])
+    def request(self, body):
+        async def read_json():
+            return body
+        return SimpleNamespace(
+            cookies={SESSION_COOKIE: self.login["session_id"]},
+            headers={"X-CSRF-Token": self.login["csrf_token"]}, remote="", method="POST",
+            rel_url=SimpleNamespace(query={}, path="/api/promconfig/targets"), json=read_json, match_info={},
+        )
 
-    async def test_probe_write_obeys_readonly_mode(self):
-        # PERM-03 removed the per-session access_mode switch; ctx.readonly is
-        # the live control and must still keep writes from reaching the service.
-        self.tools.ctx.readonly = True
-        with self.assertRaises(McpToolError) as error:
-            await self.tools.call("config.prom_target_add", self.args, invocation_context=self.meta)
-        self.assertEqual(error.exception.code, "readonly_mode_rejects_write")
-        self.pc.add_target.assert_not_awaited()
+    async def add(self, body):
+        response = await self.app.api_promconfig_target_add(self.request(body))
+        return response, json.loads(response.body)
 
-    async def test_automatic_and_approved_calls_pass_probe_to_service(self):
-        self.duty.set_settings({"auto_access_mode": "readwrite", "auto_approval_mode": "automatic"})
-        result = await self.tools.call("config.prom_target_add", self.args, invocation_context=self.meta)
-        self.assertTrue(result["ok"])
-        self.pc.add_target.assert_awaited_once_with(address=URL, labels=LABELS, probe=PROBE, actor="mcp_agent")
-        self.pc.add_target.reset_mock()
-        # Repeating an identical write is idempotent and correctly blocked from
-        # running twice, so the approval dispatch is exercised with a distinct write.
-        other_probe = {**PROBE, "job_name": "other-probe"}
-        other = {**self.args, "address": "http://172.16.0.14:9116/", "probe": other_probe}
-        result = await self.tools.call_approved("config.prom_target_add", other, authority_session_id=self.sid)
-        self.assertTrue(result["ok"])
-        self.pc.add_target.assert_awaited_once_with(
-            address="http://172.16.0.14:9116/", labels=LABELS, probe=other_probe, actor="mcp_agent")
+    async def test_probe_body_creates_blackbox_job(self):
+        response, data = await self.add({
+            "address": "https://www.hctdelec.com",
+            "labels": {"asset": "e-waf", "service": "www.hctdelec.com"},
+            "probe": {"exporter": "101.37.166.214:9115", "module": "http_2xx", "job_name": "site-probe-www"},
+        })
+        self.assertEqual(response.status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["probe"], {"exporter": "101.37.166.214:9115", "module": "http_2xx"})
+        job = parse_simple_yaml(await self.fs.read_text("prometheus.yml"))["scrape_configs"][1]
+        self.assertEqual(job["job_name"], "site-probe-www")
+        self.assertEqual(job["metrics_path"], "/probe")
+        self.assertEqual(job["static_configs"], [{"targets": ["https://www.hctdelec.com"],
+                                                  "labels": {"asset": "e-waf", "service": "www.hctdelec.com"}}])
+        self.assertEqual(job["relabel_configs"][-1], {"target_label": "__address__",
+                                                      "replacement": "101.37.166.214:9115"})
 
-    async def test_normal_target_handler_does_not_add_probe_argument(self):
-        self.duty.set_settings({"auto_access_mode": "readwrite", "auto_approval_mode": "automatic"})
-        await self.tools.call("config.prom_target_add", {"address": "host:9100"}, invocation_context=self.meta)
-        self.pc.add_target.assert_awaited_once_with(address="host:9100", labels={}, actor="mcp_agent")
+    async def test_body_without_probe_keeps_the_node_target_path(self):
+        response, data = await self.add({"address": "10.0.0.5:9100", "labels": {"asset": "web-01"}})
+        self.assertEqual(response.status, 200)
+        self.assertTrue(data["ok"])
+        self.assertNotIn("probe", data)
+        raw = await self.fs.read_text("prometheus.yml")
+        self.assertNotIn("/probe", raw)
+        items = json.loads(await self.fs.read_text("file_sd/ayana-nodes.json"))
+        self.assertEqual(items, [{"targets": ["10.0.0.5:9100"], "labels": {"asset": "web-01"}}])
+
+    async def test_invalid_probe_body_is_rejected_without_writing(self):
+        before = await self.fs.read_text("prometheus.yml")
+        response, data = await self.add({
+            "address": "https://www.hctdelec.com",
+            "probe": {"exporter": "101.37.166.214:9115", "surprise": "x"},
+        })
+        self.assertEqual(response.status, 400)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "bad_probe")
+        self.assertEqual(await self.fs.read_text("prometheus.yml"), before)
 
 
 if __name__ == "__main__":

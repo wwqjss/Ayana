@@ -10,11 +10,7 @@
 
 <title>Ayana</title>
 
-<link rel="stylesheet" href="/static/app.css?v=20261118-workspace">
-
-<link rel="stylesheet" href="/static/workbench.css?v=20261110-design-system-v3">
-
-<link rel="stylesheet" href="/static/xterm/xterm.css">
+<link rel="stylesheet" href="/static/app.css?v=20261203-design-system-v1">
 
 </head>
 
@@ -121,10 +117,6 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span>总览</span>
         </button>
-        <button data-tab="agent" class="tab" type="button" title="Agent">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2.5"/><path d="M12 8V5M9 3h6"/><circle cx="9.2" cy="13" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.8" cy="13" r="1.1" fill="currentColor" stroke="none"/></svg>
-          <span>Agent</span>
-        </button>
         <button data-tab="incidents" class="tab" type="button" title="事件">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4l8.5 15h-17L12 4z"/><path d="M12 10v4M12 16.5v.5"/></svg>
           <span>事件</span>
@@ -141,14 +133,6 @@
         <button data-tab="audit" class="tab" type="button" title="审计">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7 3.5h10a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg>
           <span>审计</span>
-        </button>
-        <button data-tab="knowledge" class="tab" type="button" title="知识库">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 5.5A1.5 1.5 0 0 1 6.5 4H18v14H6.5A1.5 1.5 0 0 0 5 19.5v-14z"/><path d="M5 19.5A1.5 1.5 0 0 1 6.5 18H18v2H6.5A1.5 1.5 0 0 1 5 19.5z"/><path d="M9 8h5"/></svg>
-          <span>知识库</span>
-        </button>
-        <button data-tab="connections" class="tab" type="button" title="连接">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M8 3v5M16 3v5M6.5 8h11v3a5.5 5.5 0 0 1-5.5 5.5A5.5 5.5 0 0 1 6.5 11V8z"/><path d="M12 16.5V21"/></svg>
-          <span>连接</span>
         </button>
         <button data-tab="notify" class="tab" type="button" title="通知">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 10a6 6 0 1 1 12 0c0 4 1.5 5.5 1.5 5.5h-15S6 14 6 10z"/><path d="M10 19a2 2 0 0 0 4 0"/></svg>
@@ -260,7 +244,7 @@
 
         <div class="subnav" id="monitor-subnav">
           <button data-sub="metrics" class="subtab active">资源状态</button>
-          <button data-sub="checks" class="subtab">检查配置</button>
+          <button data-sub="hosts" class="subtab">连接</button>
           <button data-sub="prom" class="subtab">高级：Prometheus / 规则</button>
         </div>
 
@@ -317,98 +301,41 @@
 
           <div id="monitor-hosts-strip" class="monitor-strip"></div>
 
-          <div id="monitor-onboard" class="monitor-onboard hidden">
-            <h3>接入这台主机的资源监控</h3>
-            <p class="muted small">这台主机还没有当前资源数据。接入采集器后可查看资源趋势，下方业务检查可以独立使用。</p>
-            <div class="form-row" id="monitor-install-row">
-              <button class="btn primary" id="monitor-detect" type="button">一键接入监控（分步）</button>
-              <span class="muted small">自动检测采集器、安装并注册。</span>
-            </div>
-            <div id="monitor-install-box"></div>
-            <details class="pc-adv">
-              <summary>高级：采集器管理</summary>
-              <div class="form-row">
-                <label>当前主机 <select id="pc-ne-asset" disabled></select></label>
-                <input id="pc-ne-register" placeholder="采集地址（可留空）" style="min-width:220px">
-                <button class="btn primary" id="pc-ne-register-btn" type="button">注册采集器</button>
-                <button class="btn" id="pc-ne-check" type="button">状态</button>
-                <button class="btn" id="pc-ne-start" type="button">启动</button>
-                <button class="btn" id="pc-ne-stop" type="button">停止</button>
-              </div>
-              <div id="promconfig-ne"></div>
-            </details>
-          </div>
         </div>
 
         <div id="monitor-body"></div>
         <div class="card" id="monitor-business-card">
           <div class="monitor-business-heading">
-            <div><h2>业务状态</h2><p class="muted small">当前主机的服务与探测检查，汇总 Prometheus 和 Ayana 原生结果。</p></div>
-            <button class="btn" id="monitor-configure" type="button">配置业务检查</button>
+            <div><h2>业务状态</h2><p class="muted small">当前主机的服务与探测检查，汇总 Prometheus 结果。</p></div>
           </div>
           <div id="monitor-business" aria-live="polite"></div>
         </div>
         </div>
 
-        <div id="monitor-sub-checks" class="subpanel hidden">
-          <div class="card">
-            <h2>配置业务检查</h2>
-            <p class="muted small">
-              在已登记主机上创建端口监听、服务状态或只读探测检查。结果统一显示在「资源状态」。
-              异常进入事件与通知，原生检查可以独立于 Prometheus 使用。
-              自然语言配置请直接对 MiMoCode 说（MCP <code>config.check_add</code>），下面是手动表单。
-            </p>
-            <h3 class="check-form-title">基本配置</h3>
-            <div class="form-row">
-              <label>所属主机
-                <select id="chk-asset"></select>
-              </label>
-              <label>类型
-                <select id="chk-kind">
-                  <option value="">请选择检查方式</option>
-                </select>
-              </label>
-              <label>检查名称 <input id="chk-name" placeholder="例如：网站运行状态"></label>
-            </div>
-            <p class="muted small">名称可使用中文和空格。填写后的内容都可以修改，确认创建后才会保存。</p>
-            <div class="form-row" id="chk-params-port">
-              <label>端口 <input id="chk-port" type="number" placeholder="8080"></label>
-              <label>协议
-                <select id="chk-proto"><option value="">加载中</option></select>
-              </label>
-            </div>
-            <div class="form-row hidden" id="chk-params-service">
-              <label>服务名称 <input id="chk-unit" placeholder="例如：nginx"></label>
-            </div>
-            <div class="form-row hidden" id="chk-params-command">
-              <label>探测命令 <input id="chk-cmd" placeholder="使用此主机允许的只读探测命令" style="min-width:320px"></label>
-              <label>期望
-                <select id="chk-expect">
-                  <option value="">加载中</option>
-                </select>
-              </label>
-              <label>匹配串 <input id="chk-expect-val" placeholder="ok"></label>
-            </div>
-            <h3 class="check-form-title">检查与告警</h3>
-            <div class="form-row">
-              <label>检测间隔（秒） <input id="chk-interval" type="number"></label>
-              <label>连续失败次数 <input id="chk-threshold" type="number"></label>
-              <label>级别
-                <select id="chk-severity">
-                  <option value="">加载中</option>
-                </select>
-              </label>
-              <button class="btn primary" id="chk-add" type="button">添加检查</button>
-              <button class="btn" id="chk-refresh" type="button">刷新</button>
-            </div>
-            <div id="chk-list"></div>
-            <div id="chk-summary" class="live-summary"></div>
-            <div id="chk-form-msg" role="status" aria-live="polite"></div>
+
+        <div id="monitor-sub-hosts" class="subpanel hidden">
+        <div class="card">
+          <div class="monitor-business-heading">
+            <div><h2>连接</h2><p class="muted small">登记主机与监控地址。</p></div>
+            <button id="connections-add-open" class="btn primary" type="button">添加主机</button>
           </div>
-          <div class="card">
-            <h2>执行动态</h2>
-            <div id="chk-activity"></div>
+          <p id="connections-load-error" class="workspace-feedback" role="alert" aria-live="polite"></p>
+          <div class="conn-toolbar">
+            <input id="conn-host-search" class="conn-search" type="search" placeholder="搜索主机名称、地址…" autocomplete="off">
+            <span id="host-list-count" class="workspace-count" aria-live="polite">—</span>
           </div>
+          <div id="host-list" class="conn-list"></div>
+          <!-- 表单暂存：保留原 id 供既有事件绑定使用，打开抽屉时移入 -->
+          <div id="conn-form-stash" class="hidden" aria-hidden="true">
+            <div id="host-add-form" class="form-row workspace-form">
+              <label>主机 ID<input id="host-id" placeholder="例如 web-01" autocomplete="off"></label>
+              <label>名称<input id="host-name" placeholder="主机显示名称"></label>
+              <label>监控地址<input id="host-addr" placeholder="IP 地址或域名" autocomplete="off"></label>
+              <div class="workspace-actions workspace-field-wide"><button class="btn primary" id="host-add-btn" type="button">添加主机</button></div>
+              <p class="workspace-feedback" id="host-add-msg" aria-live="polite"></p>
+            </div>
+          </div>
+        </div>
         </div>
 
         <div id="monitor-sub-prom" class="subpanel hidden">
@@ -437,7 +364,15 @@
           <div class="form-row">
             <input id="pc-target-addr" placeholder="地址，如 10.0.0.5:9100" style="min-width:220px">
             <input id="pc-target-asset" placeholder="资产 id，如 web-01">
+            <label class="small" style="display:flex;align-items:center;gap:4px">
+              <input type="checkbox" id="pc-target-probe"> HTTP 探测
+            </label>
             <button class="btn primary" id="pc-target-add" type="button">添加</button>
+          </div>
+          <div class="form-row" id="pc-probe-fields" hidden>
+            <input id="pc-target-exporter" placeholder="blackbox 地址，如 10.0.0.5:9115">
+            <input id="pc-target-module" placeholder="探测模块，默认 http_2xx">
+            <input id="pc-target-job" placeholder="任务名（可选，留空自动生成）">
           </div>
           <div id="promconfig-targets"></div>
         </div>
@@ -466,233 +401,8 @@
 
 
 
-      <section id="tab-agent" class="tab-panel hidden">
-        <div id="agent-workbench" class="agent-workbench">
-          <aside class="aw-left" id="aw-left">
-            <div class="aw-left-head">
-              <button type="button" class="btn primary small" id="aw-new-session">+ 新建会话</button>
-              <button type="button" class="btn ghost small" id="aw-settings-btn" title="Agent 设置">设置</button>
-              <button type="button" class="btn ghost small" id="aw-pending">待处理执行</button>
-            </div>
-            <div class="aw-session-list" id="aw-session-list"></div>
-          </aside>
-          <section class="aw-center" id="aw-center" aria-label="MiMoCode 原生工作区">
-            <div class="aw-chat-head" id="aw-chat-head">
-              <div class="aw-title-row">
-                <div>
-                  <div class="aw-chat-title" id="aw-chat-title">MiMoCode 工作台</div>
-                  <div class="aw-chat-meta" id="aw-chat-meta"></div>
-                </div>
-                <div class="aw-term-actions">
-                  <span id="aw-term-status" class="aw-term-status" role="status">未接入</span>
-                  <span id="aw-task-state" class="aw-task-state" role="status"></span>
-                  <button type="button" class="btn ghost small" id="aw-copy-result" disabled>复制结果</button>
-                  <button type="button" class="btn primary small hidden" id="aw-term-reconnect">连接会话</button>
-                  <button type="button" class="btn primary small hidden" id="aw-term-acquire">接管控制</button>
-                  <button type="button" class="btn ghost small hidden" id="aw-term-release">释放控制</button>
-                  <label class="aw-account-picker"><span>账号组</span><select id="aw-account-group" aria-label="当前会话账号组" title="仅改变当前会话，下次执行生效" disabled><option value="">跟随默认</option></select></label>
-                  <details class="aw-session-menu">
-                    <summary class="btn ghost small" aria-label="会话操作">···</summary>
-                    <div class="aw-menu-items">
-                      <button type="button" class="btn ghost small hidden" id="aw-term-disconnect">离开视图</button>
-                      <button type="button" class="btn ghost small hidden" id="aw-pause-duty">暂停值班</button>
-                      <button type="button" class="btn ghost small hidden" id="aw-resume-duty">恢复值班</button>
-                      <button type="button" class="btn ghost small hidden" id="aw-recover-task">恢复任务</button>
-                      <button type="button" class="btn ghost small hidden" id="aw-archive">归档会话</button>
-                      <button type="button" class="btn ghost small hidden" id="aw-reopen">续接为手动会话</button>
-                      <button type="button" class="btn danger small hidden" id="aw-term-stop">停止任务</button>
-                      <button type="button" class="btn danger small hidden" id="aw-delete-session">删除会话</button>
-                      <button type="button" class="btn danger small hidden" id="aw-delete-stop">停止并删除</button>
-                    </div>
-                  </details>
-                </div>
-              </div>
-            </div>
-            <div id="aw-task-feedback" class="aw-task-feedback hidden" role="status" aria-live="polite"></div>
-            <div id="aw-terminal" class="aw-terminal">
-              <div id="aw-term-host" class="aw-term-host"></div>
-              <div id="aw-term-notice" class="aw-term-notice" role="status" aria-live="polite">选择左侧已有会话，或点击「新建会话」创建任务。</div>
-            </div>
-            <div id="aw-copy-panel" class="aw-copy-panel hidden" role="region" aria-label="复制内容">
-              <div class="aw-copy-heading"><span id="aw-copy-status" role="status" aria-live="polite">复制内容</span><button type="button" class="btn ghost small" id="aw-copy-dismiss" aria-label="关闭复制内容">关闭</button></div>
-              <textarea id="aw-copy-text" rows="3" readonly aria-label="待复制文本"></textarea>
-              <div class="aw-copy-actions"><span class="aw-muted">此处仅用于复制，不会发送给 Agent。</span><button type="button" class="btn primary small" id="aw-copy-local">复制到本机</button></div>
-            </div>
-          </section>
-          <aside class="aw-right" id="aw-right">
-            <div class="aw-section">
-              <h4>任务进度</h4>
-              <div id="aw-progress" class="aw-muted">—</div>
-            </div>
-            <div class="aw-section">
-              <h4>关联告警</h4>
-              <div id="aw-incidents"></div>
-            </div>
-            <div class="aw-section">
-              <h4>执行结果</h4>
-              <div id="aw-results"></div>
-            </div>
-          </aside>
-          <button type="button" class="aw-toggle aw-toggle-left" id="aw-toggle-left" title="折叠左栏">☰</button>
-          <button type="button" class="aw-toggle aw-toggle-right" id="aw-toggle-right" title="折叠右栏">▤</button>
-        </div>
-      </section>
-      <section id="tab-connections" class="tab-panel workspace-page hidden">
-        <header class="workspace-head">
-          <div><h1>连接</h1><p>管理主机、连接凭据与节点之间的心跳。</p></div>
-          <button id="connections-add-open" class="btn primary" type="button">添加主机</button>
-        </header>
-        <nav class="subnav workspace-tabs" id="connections-subnav" aria-label="连接分类">
-          <button data-sub="hosts" class="subtab active" type="button">主机</button>
-          <button data-sub="groups" class="subtab" type="button">账号组</button>
-          <button data-sub="creds" class="subtab" type="button">凭据库</button>
-          <button data-sub="nodewatch" class="subtab" type="button">节点守望</button>
-        </nav>
-        <div id="connections-sub-hosts" class="subpanel">
-          <p id="connections-load-error" class="workspace-feedback" role="alert" aria-live="polite"></p>
-          <div class="conn-toolbar">
-            <input id="conn-host-search" class="conn-search" type="search" placeholder="搜索主机名称、地址…" autocomplete="off">
-            <span id="host-list-count" class="workspace-count" aria-live="polite">—</span>
-          </div>
-          <div id="host-list" class="conn-list"></div>
-        </div>
-        <div id="connections-sub-groups" class="subpanel hidden">
-          <div class="conn-toolbar">
-            <p class="workspace-description">管理 SSH 账号及其分组；Agent 默认账号组与会话账号组均从这里选择。</p>
-            <button id="group-create-open" class="btn primary" type="button">+ 新建账号组</button>
-          </div>
-          <div id="account-groups-list" class="conn-list"></div>
-        </div>
-        <div id="connections-sub-creds" class="subpanel hidden">
-          <div class="conn-toolbar">
-            <p class="workspace-description">管理密码与密钥，列表仅显示凭据摘要。</p>
-            <span class="conn-toolbar-actions">
-              <span id="ssh-creds-count" class="workspace-count" aria-live="polite">—</span>
-              <button id="cred-import-open" class="btn" type="button">导入凭据</button>
-              <button id="cred-gen-open" class="btn primary" type="button">生成密钥对</button>
-            </span>
-          </div>
-          <div id="ssh-creds" class="conn-list"></div>
-        </div>
-        <!-- 表单暂存：保留原 id 供既有事件绑定使用，打开抽屉时移入 -->
-        <div id="conn-form-stash" class="hidden" aria-hidden="true">
-          <div class="form-row workspace-form" id="account-group-create">
-            <label>账号组名称<input id="ag-name" placeholder="你自定义，如 ops / monitor / default" autocomplete="off"></label>
-            <label>显示名<input id="ag-label" placeholder="例如 运维账号"></label>
-            <label class="workspace-field-wide">描述<input id="ag-desc" placeholder="可选。组名只是标签，不代表权限"></label>
-            <div class="workspace-actions"><button class="btn primary" id="ag-create-btn" type="button">创建账号组</button></div>
-            <p class="workspace-feedback" id="ag-msg" aria-live="polite"></p>
-          </div>
-          <div class="form-row workspace-form" id="ag-assign-form">
-            <label>账号组<select id="ag-assign-group"></select></label>
-            <label>主机<select id="ag-assign-asset"></select></label>
-            <label>已有凭据<select id="ag-assign-cred"><option value="">沿用已有账号凭据</option></select></label>
-            <label>登录用户<input id="ag-assign-user" placeholder="root" autocomplete="off"></label>
-            <div class="workspace-actions"><button class="btn primary" id="ag-assign-btn" type="button">把账号挂进组</button></div>
-          </div>
-          <div id="host-add-form" class="form-row workspace-form">
-            <label>主机 ID<input id="host-id" placeholder="例如 web-01" autocomplete="off"></label>
-            <label>名称<input id="host-name" placeholder="主机显示名称"></label>
-            <label>地址<input id="host-addr" placeholder="IP 地址或域名" autocomplete="off"></label>
-            <label>端口<input id="host-port" type="number" value="22" min="1" max="65535"></label>
-            <label>用户<input id="host-user" placeholder="root" autocomplete="off"></label>
-            <label>账号组<span class="workspace-inline"><select id="host-role"></select><button class="btn" id="role-add-btn" type="button">管理账号组</button></span></label>
-            <label>认证方式<select id="host-auth"><option value="password">密码</option><option value="key">私钥</option><option value="cred">已有凭据</option><option value="none">暂不配置</option></select></label>
-            <label id="host-auth-password-wrap">密码<input id="host-password" type="password" placeholder="SSH 密码" autocomplete="new-password"></label>
-            <label id="host-auth-key-wrap" class="workspace-field-wide hidden">私钥<textarea id="host-private-key" class="secret-editor" rows="4" placeholder="粘贴完整 PEM 私钥，保留换行" autocomplete="off" spellcheck="false"></textarea></label>
-            <label id="host-auth-cred-wrap" class="hidden">凭据<select id="host-cred"><option value="">（无）</option></select></label>
-            <div class="workspace-actions workspace-field-wide"><button class="btn primary" id="host-add-btn" type="button">添加主机</button></div>
-            <div id="role-add-form" class="form-row workspace-form workspace-inset hidden">
-              <label>账号组名称<input id="role-name" placeholder="你自定义的组名，如 ops / monitor / default"></label>
-              <label>显示名<input id="role-label" placeholder="例如 运维账号"></label>
-              <label class="workspace-field-wide">描述<input id="role-desc" placeholder="可选。组名只是标签，不代表权限；实际权限由服务器账号决定"></label>
-              <div class="workspace-actions"><button class="btn primary" id="role-save-btn" type="button">保存账号组</button><button class="btn" id="role-cancel-btn" type="button">取消</button></div>
-            </div>
-            <p class="workspace-feedback" id="host-add-msg" aria-live="polite"></p>
-          </div>
-          <div id="credential-editor-form">
-            <p class="workspace-description">已有凭据可直接绑定到主机；私钥请粘贴完整 PEM 内容并保留换行。</p>
-            <div class="form-row workspace-form">
-              <label>名称<input id="ssh-cred-name" placeholder="例如 web-01-root" autocomplete="off"></label>
-              <label>类型<select id="ssh-cred-kind"><option value="password">密码</option><option value="private_key">私钥</option></select></label>
-              <label class="workspace-field-wide">密码或私钥<input id="ssh-cred-secret" placeholder="输入密码" type="password" autocomplete="new-password"></label>
-            </div>
-            <div class="workspace-actions"><button class="btn primary" id="ssh-cred-save" type="button">导入凭据</button><button class="btn" id="ssh-cred-gen" type="button">生成密钥对</button></div>
-          </div>
-          <div id="connection-test-form">
-            <div class="form-row workspace-form">
-              <label>主机<select id="ssh-test-asset"></select></label>
-              <label>账号组<select id="ssh-test-role"></select></label>
-            </div>
-            <div class="workspace-actions"><button class="btn primary" id="ssh-test-btn" type="button">测试连接</button></div>
-            <p id="ssh-test-summary" class="workspace-feedback" aria-live="polite"></p>
-            <details class="workspace-diagnostics"><summary>测试详情</summary><pre id="ssh-test-out" class="small"></pre></details>
-          </div>
-        </div>
-        <div id="connections-sub-nodewatch" class="subpanel hidden">
-          <div class="card workspace-card">
-            <div class="workspace-card-head"><div><h2>节点守望</h2><p class="workspace-description">通过节点间心跳确认对端状态。</p></div><button id="nw-refresh" class="btn" type="button">刷新状态</button></div>
-            <div id="nw-status-summary" class="nodewatch-status-grid" aria-live="polite"><p class="muted small">正在读取节点状态…</p></div>
-            <details class="workspace-diagnostics"><summary>诊断数据</summary><pre id="nw-status" class="small"></pre></details>
-          </div>
-          <p id="nw-err" class="workspace-feedback" role="status" aria-live="polite"></p>
-          <details id="nw-pair-panel" class="workspace-disclosure">
-            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">配对与心跳设置</span><span class="workspace-summary-note">生成接收邀请，或配置发送目标与周期</span></span></summary>
-            <div class="workspace-disclosure-body">
-              <p class="workspace-description">接收端生成邀请后，在发送端粘贴并核对指纹。已有配对优先复用现有密钥。</p>
-              <div class="form-row"><label>配置方向<select id="nw-role"><option value="recv">接收心跳（生成邀请）</option><option value="send">发送心跳（粘贴邀请）</option></select></label></div>
-              <div id="nw-recv-box">
-              <div class="form-row">
-                <label>允许的对端节点名
-                  <input id="nw-node-id" placeholder="如 node-1" />
-                </label>
-                <label>心跳对外地址（可选）
-                  <input id="nw-url" placeholder="默认按当前访问地址推断" />
-                </label>
-              </div>
-              <div class="form-row">
-                <button id="nw-gen-keep" class="btn primary" type="button">生成配对邀请</button>
-                <button id="nw-gen" class="btn danger" type="button">轮换密钥并生成</button>
-              </div>
-              <div id="nw-invite-box" class="hidden">
-                <p class="small muted">指纹 <b id="nw-fp"></b> · 请与发送端核对 · 请在 10 分钟内完成粘贴</p>
-                <textarea id="nw-invite" rows="3" readonly></textarea>
-                <div class="form-row">
-                  <button id="nw-copy" class="btn" type="button">复制邀请串</button>
-                </div>
-              </div>
-            </div>
-<div id="nw-send-box" class="hidden">
-              <div class="form-row">
-                <label>心跳间隔（秒）
-                  <input id="nw-interval" type="number" min="10" step="1" placeholder="默认 60" />
-                </label>
-                <button id="nw-save-interval" class="btn" type="button">保存心跳周期</button>
-              </div>
-              <div class="form-row">
-                <label>粘贴邀请串
-                  <textarea id="nw-paste" rows="3" placeholder="AYANA-WATCH1...."></textarea>
-                </label>
-              </div>
-              <div class="form-row">
-                <button id="nw-parse" class="btn" type="button">解析</button>
-              </div>
-              <div id="nw-parse-box" class="hidden">
-                <p class="small">目标 <b id="nw-p-url"></b></p>
-                <p class="small">节点 <b id="nw-p-node"></b></p>
-                <p class="small">指纹 <b id="nw-p-fp"></b> <span class="muted">（请与接收端核对）</span></p>
-                <div class="form-row">
-                  <label>核对指纹后确认
-                    <input id="nw-p-fp-in" placeholder="输入指纹确认" />
-                  </label>
-                  <button id="nw-apply" class="btn primary" type="button">保存并启用发送</button>
-                </div>
-              </div>
-            </div>
-            </div>
-          </details>
-        </div>
-      </section>
+      <!-- 连接已并入 资源 → 连接；保留空锚点兼容旧 hash -->
+      <section id="tab-connections" class="tab-panel hidden"></section>
 
 
 
@@ -701,6 +411,7 @@
         <nav class="subnav workspace-tabs" id="notify-subnav" aria-label="通知记录分类">
           <button data-sub="messages" class="subtab active" type="button">消息记录</button>
           <button data-sub="outbox" class="subtab" type="button">发送记录</button>
+          <button data-sub="nodewatch" class="subtab" type="button">节点守望</button>
         </nav>
         <div id="notify-sub-channels" class="subpanel hidden"><p class="workspace-description">渠道配置位于设置中的「通知渠道」。</p></div>
         <div id="notify-sub-messages" class="subpanel">
@@ -789,63 +500,73 @@
 
         </div>
         </div>
-      </section>
-
-
-
-      <section id="tab-knowledge" class="tab-panel hidden">
-
-        <div class="card">
-
-          <h2>运维知识库</h2>
-
-          <p class="muted small">一个知识主题 = 一个 Markdown。供 Agent 调查与人工查阅；不授予执行权。</p>
-
-          <div class="form-row" id="kb-filters">
-
-            <label>搜索 <input id="kb-q" placeholder="标题 / 标签 / 正文…"></label>
-
-            <label>类型
-
-              <select id="kb-type">
-
-                <option value="">全部</option>
-
-                <option value="system">system 系统/链路</option>
-
-                <option value="issue">issue 典型故障</option>
-
-                <option value="procedure">procedure 方法</option>
-
-              </select>
-
-            </label>
-
-            <label>状态
-
-              <select id="kb-status">
-
-                <option value="">全部</option>
-
-                <option value="active">active 有效</option>
-
-                <option value="deprecated">deprecated 废弃</option>
-
-                <option value="historical">historical 历史</option>
-
-              </select>
-
-            </label>
-
-            <button class="btn primary" id="kb-search" type="button">搜索</button>
-
+        <div id="notify-sub-nodewatch" class="subpanel hidden">
+          <div class="card workspace-card">
+            <div class="workspace-card-head"><div><h2>节点守望</h2><p class="workspace-description">通过节点间心跳确认对端状态。</p></div><button id="nw-refresh" class="btn" type="button">刷新状态</button></div>
+            <div id="nw-status-summary" class="nodewatch-status-grid" aria-live="polite"><p class="muted small">正在读取节点状态…</p></div>
+            <details class="workspace-diagnostics"><summary>诊断数据</summary><pre id="nw-status" class="small"></pre></details>
           </div>
-
+          <p id="nw-err" class="workspace-feedback" role="status" aria-live="polite"></p>
+          <details id="nw-pair-panel" class="workspace-disclosure">
+            <summary><span class="workspace-summary-text"><span class="workspace-summary-title">配对与心跳设置</span><span class="workspace-summary-note">生成接收邀请，或配置发送目标与周期</span></span></summary>
+            <div class="workspace-disclosure-body">
+              <p class="workspace-description">接收端生成邀请后，在发送端粘贴并核对指纹。已有配对优先复用现有密钥。</p>
+              <div class="form-row"><label>配置方向<select id="nw-role"><option value="recv">接收心跳（生成邀请）</option><option value="send">发送心跳（粘贴邀请）</option></select></label></div>
+              <div id="nw-recv-box">
+              <div class="form-row">
+                <label>允许的对端节点名
+                  <input id="nw-node-id" placeholder="如 node-1" />
+                </label>
+                <label>心跳对外地址（可选）
+                  <input id="nw-url" placeholder="默认按当前访问地址推断" />
+                </label>
+              </div>
+              <div class="form-row">
+                <button id="nw-gen-keep" class="btn primary" type="button">生成配对邀请</button>
+                <button id="nw-gen" class="btn danger" type="button">轮换密钥并生成</button>
+              </div>
+              <div id="nw-invite-box" class="hidden">
+                <p class="small muted">指纹 <b id="nw-fp"></b> · 请与发送端核对 · 请在 10 分钟内完成粘贴</p>
+                <textarea id="nw-invite" rows="3" readonly></textarea>
+                <div class="form-row">
+                  <button id="nw-copy" class="btn" type="button">复制邀请串</button>
+                </div>
+              </div>
+            </div>
+<div id="nw-send-box" class="hidden">
+              <div class="form-row">
+                <label>心跳间隔（秒）
+                  <input id="nw-interval" type="number" min="10" step="1" placeholder="默认 60" />
+                </label>
+                <button id="nw-save-interval" class="btn" type="button">保存心跳周期</button>
+              </div>
+              <div class="form-row">
+                <label>粘贴邀请串
+                  <textarea id="nw-paste" rows="3" placeholder="AYANA-WATCH1...."></textarea>
+                </label>
+              </div>
+              <div class="form-row">
+                <button id="nw-parse" class="btn" type="button">解析</button>
+              </div>
+              <div id="nw-parse-box" class="hidden">
+                <p class="small">目标 <b id="nw-p-url"></b></p>
+                <p class="small">节点 <b id="nw-p-node"></b></p>
+                <p class="small">指纹 <b id="nw-p-fp"></b> <span class="muted">（请与接收端核对）</span></p>
+                <div class="form-row">
+                  <label>核对指纹后确认
+                    <input id="nw-p-fp-in" placeholder="输入指纹确认" />
+                  </label>
+                  <button id="nw-apply" class="btn primary" type="button">保存并启用发送</button>
+                </div>
+              </div>
+            </div>
+            </div>
+          </details>
         </div>
-
-        <div id="knowledge-list"></div>
-
       </section>
+
+
+
 
 
 
@@ -868,7 +589,7 @@
           </aside>
           <section class="settings-main" aria-labelledby="settings-section-title">
             <header class="settings-header">
-              <h2 id="settings-section-title">模型</h2>
+              <h2 id="settings-section-title">个人资料</h2>
             </header>
             <div id="settings-content" class="settings-content" role="region" aria-labelledby="settings-section-title" tabindex="-1"></div>
             <footer id="settings-actions" class="settings-actions"></footer>
@@ -1124,15 +845,9 @@
 
 <script src="/static/qrcode.js?v=9"></script>
 
-<script src="/static/xterm/xterm.js"></script>
-
-<script src="/static/xterm/xterm-addon-fit.js"></script>
-<script src="/static/terminal_clipboard.js?v=20261027-lifecycle2"></script>
-
-<script src="/static/app.js?v=20261118-workspace"></script>
-<script src="/static/dashboards.js?v=20261118-workspace"></script>
-<script src="/static/settings.js?v=20261110-design-system-v3"></script>
-<script src="/static/workbench.js?v=20261118-workspace"></script>
+<script src="/static/app.js?v=20261203-design-system-v1"></script>
+<script src="/static/dashboards.js?v=20261203-design-system-v1"></script>
+<script src="/static/settings.js?v=20261203-design-system-v1"></script>
 
 </body>
 

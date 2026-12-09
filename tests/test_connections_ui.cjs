@@ -1,4 +1,4 @@
-/* Exercise real connection/NodeWatch callbacks against controlled DOM and API ordering. */
+/* Exercise real host-registration and NodeWatch callbacks against controlled DOM and API ordering. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -38,29 +38,25 @@ class Element {
   scrollIntoView() { this.scrolled = true; }
 }
 
-const hosts = [{ id: "romi", display_name: "ROMI", enabled: true, objects: [], ssh_endpoints: [{ asset_id: "romi", role: "default", username: "ops", host: "10.0.0.14", port: 22, credential_id: "key1", host_key_trusted_at: 1, host_key_sha256: "SHA256:host" }] }];
-const credentials = [{ id: "key1", name: "Romi key", kind: "private_key", public_key: "ssh-ed25519 PUBLIC", secret: "MUST NEVER APPEAR" }, { id: "pw1", name: "Password", kind: "password", secret: "MUST NEVER APPEAR" }];
+const hosts = [{ id: "romi", display_name: "ROMI", enabled: true, host: "10.0.0.14" }];
 const nodeStatus = { send: { enabled: true, node_id: "romi", target_url: "https://control.test/heartbeat", interval_sec: 15, last_send: { ok: true, at: 100 } }, recv: { enabled: false, allowed_nodes: [], timeout_sec: 180 }, peers: [{ node_id: "control", status: "online", last_seen_at: 101 }] };
 
 function environment(reply, options = {}) {
   const nodes = new Map(), calls = [], opened = [], confirmations = [], events = {};
   const body = new Element("body", nodes);
   const create = (id, tag = "div") => { const node = new Element(tag, nodes); node.id = id; nodes.set(id, node); body.appendChild(node); return node; };
-  ["host-list", "ssh-creds", "host-list-count", "ssh-creds-count", "connections-load-error", "host-add-panel", "credential-editor-panel", "connections-sub-hosts", "connections-sub-nodewatch", "notify-sub-channels", "notify-sub-messages", "notify-sub-outbox", "tab-connections", "tab-notify", "modal", "modal-body", "notify-list", "notify-editor-panel", "notify-channel-count", "nw-status-summary", "nw-status", "nw-err", "nw-recv-box", "nw-send-box", "nw-invite-box", "nw-fp", "nw-parse-box", "nw-p-url", "nw-p-node", "nw-p-fp"].forEach((id) => create(id));
-  create("account-groups-list");
-  ["host-cred", "host-role", "ssh-test-asset", "ssh-test-role", "nw-role", "ssh-cred-kind"].forEach((id) => create(id, "select"));
-  ["ag-assign-group", "ag-assign-asset", "ag-assign-cred"].forEach((id) => create(id, "select"));
-  ["host-id", "ssh-cred-name", "ssh-cred-secret", "nw-interval", "nw-node-id", "nw-url", "nw-invite", "nw-paste", "nw-p-fp-in"].forEach((id) => create(id, "input"));
-  ["connections-add-open", "nw-refresh", "nw-gen", "nw-gen-keep", "nw-copy", "nw-parse", "nw-apply", "nw-save-interval"].forEach((id) => create(id, "button"));
-  const connectionTabs = ["hosts", "nodewatch"].map((sub) => { const node = create("connection-" + sub, "button"); node.dataset.sub = sub; return node; });
-  const notifyTabs = ["messages", "outbox"].map((sub) => { const node = create("notify-" + sub, "button"); node.dataset.sub = sub; return node; });
+  ["host-list", "host-list-count", "connections-load-error", "monitor-sub-hosts", "monitor-sub-metrics", "monitor-sub-prom", "tab-monitor", "notify-sub-channels", "notify-sub-messages", "notify-sub-outbox", "notify-sub-nodewatch", "tab-connections", "tab-notify", "modal", "modal-body", "notify-list", "notify-editor-panel", "notify-channel-count", "nw-status-summary", "nw-status", "nw-err", "nw-recv-box", "nw-send-box", "nw-invite-box", "nw-fp", "nw-parse-box", "nw-p-url", "nw-p-node", "nw-p-fp"].forEach((id) => create(id));
+  ["drawer", "drawer-title", "drawer-body", "conn-form-stash"].forEach((id) => create(id));
+  nodes.get("drawer").classList.add("hidden");
+  create("nw-role", "select");
+  ["nw-interval", "nw-node-id", "nw-url", "nw-invite", "nw-paste", "nw-p-fp-in"].forEach((id) => create(id, "input"));
+  ["nw-refresh", "nw-gen", "nw-gen-keep", "nw-copy", "nw-parse", "nw-apply", "nw-save-interval"].forEach((id) => create(id, "button"));
+  const connectionTabs = ["hosts"].map((sub) => { const node = create("connection-" + sub, "button"); node.dataset.sub = sub; return node; });
+  const notifyTabs = ["messages", "outbox", "nodewatch"].map((sub) => { const node = create("notify-" + sub, "button"); node.dataset.sub = sub; return node; });
   const state = { tab: "connections", focus: "", connectionsSub: "hosts", notifySub: "messages", aibotStatus: {} };
   const location = { hash: "#connections" };
   const defaults = (url) => {
     if (url === "/api/assets") return { ok: true, assets: hosts };
-    if (url === "/api/ssh/credentials") return { ok: true, credentials };
-    if (url === "/api/ssh/roles") return { ok: true, roles: [{ name: "default", label: "默认" }, { name: "ops", label: "运维" }] };
-    if (url === "/api/ssh/account-groups") return { ok: true, groups: [{ name: "default", label: "默认", members: hosts[0].ssh_endpoints }, { name: "ops", label: "运维", members: [] }] };
     if (url === "/api/node-watch/status") return { ok: true, status: nodeStatus };
     if (url === "/api/node-watch/invite/generate") return { ok: true, invite: "INVITE", fp: "fp" };
     if (url === "/api/node-watch/invite/parse") return { ok: true, url: "https://control.test", node_id: "romi", fp: "verified-separately" };
@@ -71,105 +67,90 @@ function environment(reply, options = {}) {
     console, Promise, Date, Map, Set, Number, String, Array, state, location,
     history: { replaceState: (_, __, hash) => { location.hash = hash; } },
     queueMicrotask: (callback) => Promise.resolve().then(callback),
-    window: { addEventListener() {}, renderAgentWorkbench: async () => {}, openAgentSettings: async () => { opened.push("agent"); } },
+    window: { addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }) },
     document: { createElement: (tag) => new Element(tag, nodes), createTextNode: (text) => { const node = new Element("text", nodes); node.textContent = text; return node; }, getElementById: (id) => nodes.get(id),
       querySelectorAll: (selector) => selector === "#connections-subnav .subtab" ? connectionTabs : selector === "#notify-subnav .subtab" ? notifyTabs : selector === ".tab-panel" ? [nodes.get("tab-connections"), nodes.get("tab-notify")] : [], addEventListener: (type, callback) => { events[type] = callback; }, execCommand: () => options.copyResult === true },
     $: (id) => nodes.get(id), on: (id, type, callback) => nodes.get(id)?.addEventListener(type, callback),
     api: async (url, settings = {}) => { const request = { url, method: settings.method || "GET", body: settings.body ? JSON.parse(settings.body) : null }; calls.push(request); const result = reply?.(request, defaults); return result === undefined ? defaults(url) : await result; },
-    refreshTab() {}, renderPromConfig() {}, syncChecksAsset() {}, renderChecks() {}, renderMonitor() {}, renderMessages() {}, initExtFormDom() {}, renderExtTransactions() {},
+    refreshTab() {}, renderPromConfig() {}, renderMonitor() {}, renderMessages() {}, initExtFormDom() {}, renderExtTransactions() {},
     openSettings: (section) => opened.push(section),
     confirm: (text) => { confirmations.push(text); return options.confirmResult !== false; },
     prompt: () => { throw new Error("Secrets must not use browser prompts"); },
     showModal: (title, children) => { const modal = nodes.get("modal-body"); modal.innerHTML = ""; children.forEach((child) => modal.appendChild(child)); nodes.get("modal").classList.remove("hidden"); },
     badge: (text, cls) => { const node = new Element("span", nodes); node.className = "badge " + cls; node.textContent = text; return node; },
-    hostStatusBadge: () => { const node = new Element("span", nodes); node.textContent = "SSH 已信任"; return node; },
-    credLabel: (credential) => credential.name, fmtTime: (time) => "时间 " + time,
+    fmtTime: (time) => "时间 " + time,
   });
   const cut = (start, end) => { const a = source.indexOf(start), b = source.indexOf(end, a); assert.ok(a >= 0 && b > a, start); return source.slice(a, b); };
-  for (const [start, end] of [["function el(", "async function api("], ["function currentTabFromHash(", "async function boot("], ["function fillSelect(", "async function refreshTab("], ["function renderAccountGroups(", 'on("host-auth", "change"'], ["function sshFormModal(", "const pcProgressByHost"], ["/* ---- 节点守望配对 ---- */", "/* ---- 外部事务 ---- */"], ["async function loadNotifyChannels(", "async function loadNotifyOutbox("]]) vm.runInContext(cut(start, end), context);
+  for (const [start, end] of [["function emptyState(", "async function api("], ["function currentTabFromHash(", "async function boot("], ["function fillSelect(", "async function refreshTab("], ["function openDrawer(", "/* ---- modal ---- */"], ["/* ---- 节点守望配对 ---- */", "/* ---- 外部事务 ---- */"], ["async function loadNotifyChannels(", "async function loadNotifyOutbox("]]) vm.runInContext(cut(start, end), context);
   return { nodes, calls, opened, confirmations, state, location, events, run: (code) => vm.runInContext(code, context) };
 }
 
 const tests = []; const test = (name, run) => tests.push({ name, run });
-test("legacy NodeWatch and channel bookmarks reach their new homes", async () => {
+test("NodeWatch and channel bookmarks land on their notify subviews", async () => {
   const env = environment(); env.location.hash = "#notify/nodewatch";
-  assert.equal(env.run("currentTabFromHash().tab"), "connections");
-  env.run('activateTab("notify", "nodewatch")'); assert.equal(env.location.hash, "#connections/nodewatch");
+  assert.equal(env.run("currentTabFromHash().tab"), "notify");
+  assert.equal(env.run("currentTabFromHash().focus"), "nodewatch");
+  env.run('activateTab("notify", "nodewatch")'); await flush();
+  assert.equal(env.location.hash, "#notify/nodewatch");
+  assert.equal(env.state.notifySub, "nodewatch");
+  assert.equal(env.nodes.get("notify-sub-nodewatch").classList.contains("hidden"), false);
+  assert.equal(env.nodes.get("notify-sub-messages").classList.contains("hidden"), true);
   env.run('activateTab("notify", "channels")'); await flush();
   assert.equal(env.state.notifySub, "messages"); assert.deepEqual(env.opened, ["notifications"]);
   assert.equal(env.location.hash, "#notify/messages");
 });
-test("legacy permission bookmarks open the unified Agent settings once", async () => {
+test("legacy permission bookmarks fall back to the overview tab", async () => {
   const env = environment(); env.location.hash = "#permissions/effective";
-  assert.equal(env.run("currentTabFromHash().tab"), "agent");
-  assert.equal(env.run("currentTabFromHash().focus"), "settings");
+  assert.equal(env.run("currentTabFromHash().tab"), "overview");
   env.run('activateTab("permissions", "effective")');
-  assert.equal(env.state.tab, "agent"); assert.equal(env.location.hash, "#agent/settings");
-  const start = source.indexOf("async function refreshTab() {"), end = source.indexOf("function syncChecksAsset()", start);
-  env.run(source.slice(start, end));
-  await env.run("refreshTab()"); await env.run("refreshTab()");
-  assert.deepEqual(env.opened, ["agent"]); assert.equal(env.location.hash, "#agent");
-  assert.equal(env.calls.length, 0);
+  assert.equal(env.state.tab, "overview");
 });
 test("retired permission UI has no navigation, rule editor, API calls, or permanent grants", () => {
   const html = fs.readFileSync(path.join(__dirname, "../ayana/static/index.html"), "utf8");
   assert.ok(!html.includes('data-tab="permissions"')); assert.ok(!html.includes('id="tab-permissions"'));
   for (const retired of ["/api/permissions", "/api/agent-ceiling", "allow_always", "永久允许执行", "matched_rule"]) assert.ok(!source.includes(retired), retired);
 });
-test("connection subviews update both visibility and bookmark without posting", () => {
-  const env = environment(); env.run('setConnectionsSub("nodewatch")');
-  assert.equal(env.nodes.get("connections-sub-hosts").classList.contains("hidden"), true);
-  assert.equal(env.nodes.get("connections-sub-nodewatch").classList.contains("hidden"), false);
-  assert.equal(env.location.hash, "#connections/nodewatch"); assert.equal(env.calls.length, 0);
+test("notify subviews switch panels and bookmark without posting", () => {
+  const env = environment(); env.state.tab = "notify";
+  env.run('setNotifySub("nodewatch")');
+  assert.equal(env.nodes.get("notify-sub-nodewatch").classList.contains("hidden"), false);
+  assert.equal(env.nodes.get("notify-sub-messages").classList.contains("hidden"), true);
+  assert.equal(env.location.hash, "#notify/nodewatch"); assert.equal(env.calls.length, 0);
 });
-test("host and credential details start closed and summary rows contain no action buttons or public keys", async () => {
+test("connections bookmarks land on the monitor host subpage", async () => {
+  const env = environment(); env.location.hash = "#connections";
+  assert.equal(env.run("currentTabFromHash().tab"), "connections");
+  env.run('activateTab("connections", "")'); await flush();
+  assert.equal(env.state.tab, "monitor");
+  assert.equal(env.state.monitorSub, "hosts");
+  assert.equal(env.nodes.get("monitor-sub-hosts").classList.contains("hidden"), false);
+  assert.equal(env.nodes.get("monitor-sub-metrics").classList.contains("hidden"), true);
+  assert.equal(env.calls.length, 0);
+});
+test("host rows start closed and carry no action buttons", async () => {
   const env = environment(); await env.run("renderConnections()");
-  const host = env.nodes.get("host-list").children[0], credential = env.nodes.get("ssh-creds").children[0];
-  assert.equal(host.tagName, "DETAILS"); assert.equal(host.open, false); assert.equal(credential.open, false);
-  assert.equal(host.querySelector("summary").querySelectorAll("button").length, 0);
-  assert.ok(!credential.querySelector("summary").textContent.includes("ssh-ed25519"));
-  assert.ok(!env.nodes.get("ssh-creds").textContent.includes("MUST NEVER APPEAR"));
+  const host = env.nodes.get("host-list").children[0];
+  assert.equal(host.tagName, "BUTTON");
+  assert.equal(env.nodes.get("drawer").classList.contains("hidden"), true);
+  assert.equal(host.querySelectorAll("button").length, 0);
   assert.ok(!env.calls.some((call) => call.method !== "GET"));
+  assert.deepEqual(env.calls.map((call) => call.url), ["/api/assets"]);
 });
-test("refresh retains expanded rows and selected role, credential and test host", async () => {
+test("refresh retains the open detail drawer with the registered monitor address", async () => {
   const env = environment(); await env.run("renderConnections()");
-  env.nodes.get("host-list").children[0].open = true; env.nodes.get("ssh-creds").children[1].open = true;
-  env.nodes.get("host-role").value = "ops"; env.nodes.get("host-cred").value = "pw1"; env.nodes.get("ssh-test-asset").value = "romi";
+  await env.nodes.get("host-list").children[0].click();
+  assert.equal(env.nodes.get("drawer").classList.contains("hidden"), false);
+  assert.ok(env.nodes.get("drawer-body").textContent.includes("10.0.0.14"));
   await env.run("renderConnections()");
-  assert.equal(env.nodes.get("host-list").children[0].open, true); assert.equal(env.nodes.get("ssh-creds").children[1].open, true);
-  assert.equal(env.nodes.get("host-role").value, "ops"); assert.equal(env.nodes.get("host-cred").value, "pw1"); assert.equal(env.nodes.get("ssh-test-asset").value, "romi");
+  assert.equal(env.nodes.get("drawer").classList.contains("hidden"), false);
+  assert.ok(env.nodes.get("drawer-body").textContent.includes("10.0.0.14"));
 });
-test("failed loads retain previous lists and selector drafts with an explicit error", async () => {
+test("failed loads retain the previous host list with an explicit error", async () => {
   let fail = false; const env = environment(() => fail ? { ok: false } : undefined);
-  await env.run("renderConnections()"); const previous = env.nodes.get("host-list").children[0];
-  env.nodes.get("host-cred").value = "pw1"; env.nodes.get("host-role").value = "ops";
+  await env.run("renderConnections()"); const previous = env.nodes.get("host-list").textContent;
   fail = true; await env.run("renderConnections()");
-  assert.equal(env.nodes.get("host-list").children[0], previous); assert.equal(env.nodes.get("ssh-creds").children.length, 2);
-  assert.equal(env.nodes.get("host-cred").value, "pw1"); assert.equal(env.nodes.get("host-role").value, "ops");
+  assert.equal(env.nodes.get("host-list").textContent, previous);
   assert.ok(env.nodes.get("connections-load-error").textContent.includes("暂时无法加载"));
-});
-test("account groups show actual members and retain selections without restoring read/write groups", async () => {
-  const env = environment(); await env.run("renderConnections()");
-  assert.ok(env.nodes.get("account-groups-list").textContent.includes("ops@10.0.0.14:22"));
-  const group = env.nodes.get("ag-assign-group");
-  assert.deepEqual(group.children.map(option => option.value), ["default", "ops"]);
-  assert.equal(env.nodes.get("ag-assign-cred").children[0].textContent, "沿用已有账号凭据");
-  group.value = "ops"; env.nodes.get("ag-assign-cred").value = "key1";
-  await env.run("renderConnections()");
-  assert.equal(group.value, "ops"); assert.equal(env.nodes.get("ag-assign-cred").value, "key1");
-  assert.equal(env.nodes.get("ag-assign-asset").children[0].disabled, false);
-});
-test("a failed account-group refresh retains the confirmed member list and draft", async () => {
-  let failed = false;
-  const env = environment(({url}) => failed && url === "/api/ssh/account-groups" ? {ok:false} : undefined);
-  await env.run("renderConnections()");
-  const confirmed = env.nodes.get("account-groups-list").children[0];
-  env.nodes.get("ag-assign-group").value = "ops";
-  env.nodes.get("ag-assign-cred").value = "key1";
-  failed = true; await env.run("renderConnections()");
-  assert.equal(env.nodes.get("account-groups-list").children[0], confirmed);
-  assert.equal(env.nodes.get("ag-assign-group").value, "ops"); assert.equal(env.nodes.get("ag-assign-cred").value, "key1");
-  assert.ok(env.nodes.get("connections-load-error").textContent.includes("账号组成员暂时无法加载"));
 });
 test("a late connections request cannot replace a newer result", async () => {
   const first = deferred(), second = deferred(); let requests = 0;
@@ -178,47 +159,6 @@ test("a late connections request cannot replace a newer result", async () => {
   second.resolve({ ok: true, assets: [{ ...hosts[0], id: "new", display_name: "New" }] }); await next;
   first.resolve({ ok: true, assets: hosts }); await old;
   assert.ok(env.nodes.get("host-list").textContent.includes("New")); assert.ok(!env.nodes.get("host-list").textContent.includes("ROMI"));
-});
-test("password entries cannot deploy public keys and rotate only after explicit masked submission", async () => {
-  const env = environment(); await env.run("renderConnections()");
-  const row = env.nodes.get("ssh-creds").children[1]; assert.equal(row.querySelectorAll("button")[0].disabled, true);
-  await row.querySelectorAll("button")[1].click();
-  const editor = env.nodes.get("modal-body").querySelector("input"); assert.equal(editor.type, "password");
-  assert.ok(!env.calls.some((call) => call.url.endsWith("/rotate")));
-  editor.value = "  password with spaces  "; await env.nodes.get("modal-body").querySelector("form").dispatch("submit");
-  assert.deepEqual(env.calls.find((call) => call.url.endsWith("/rotate")).body, { id: "pw1", secret: "  password with spaces  " });
-});
-test("private-key editing preserves PEM lines and leaves public-key derivation to the server", async () => {
-  const env = environment(); env.run('openCredentialRotation({id:"key1",kind:"private_key",name:"Key"})');
-  const editor = env.nodes.get("modal-body").querySelector("textarea"); editor.value = "-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----\n";
-  await env.nodes.get("modal-body").querySelector("form").dispatch("submit");
-  const body = env.calls.find((call) => call.url.endsWith("/rotate")).body;
-  assert.equal(body.secret, "-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----\n"); assert.equal(Object.hasOwn(body, "public_key"), false);
-});
-test("credential save failure retains the draft, reports failure and suppresses duplicate submissions", async () => {
-  const pending = deferred(); const env = environment(({ url }) => url.endsWith("/rotate") ? pending.promise : undefined);
-  env.run('openCredentialRotation({id:"pw1",kind:"password",name:"Password"})');
-  const form = env.nodes.get("modal-body").querySelector("form"), input = form.querySelector("input"); input.value = "keep me";
-  const first = form.dispatch("submit"); await form.dispatch("submit"); assert.equal(env.calls.length, 1);
-  pending.resolve({ ok: false, error: "权限不足" }); await first;
-  assert.equal(input.value, "keep me"); assert.ok(form.textContent.includes("权限不足")); assert.equal(form.querySelector("button").disabled, false);
-});
-test("closing a credential editor prevents a retained callback from submitting its secret", async () => {
-  const env = environment(); env.run('openCredentialRotation({id:"pw1",kind:"password",name:"Password"})');
-  const form = env.nodes.get("modal-body").querySelector("form"); form.querySelector("input").value = "must not submit";
-  env.nodes.get("modal").classList.add("hidden"); await form.dispatch("submit"); assert.equal(env.calls.length, 0);
-});
-test("credential import switches to a multiline key editor and clears incompatible secret drafts", async () => {
-  const env = environment(); env.nodes.get("ssh-cred-secret").value = "private password";
-  env.nodes.get("ssh-cred-kind").value = "private_key"; await env.nodes.get("ssh-cred-kind").dispatch("change");
-  const key = env.nodes.get("ssh-cred-secret"); assert.equal(key.tagName, "TEXTAREA"); assert.equal(key.value, "");
-  key.value = "PEM\nMULTILINE"; env.nodes.get("ssh-cred-kind").value = "password"; await env.nodes.get("ssh-cred-kind").dispatch("change");
-  assert.equal(env.nodes.get("ssh-cred-secret").tagName, "INPUT"); assert.equal(env.nodes.get("ssh-cred-secret").type, "password"); assert.equal(env.nodes.get("ssh-cred-secret").value, "");
-});
-test("a partial credential load failure retains the known host authentication and current credential choice", async () => {
-  let failed = false; const env = environment(({ url }) => failed && url === "/api/ssh/credentials" ? { ok: false } : undefined);
-  await env.run("renderConnections()"); env.nodes.get("host-cred").value = "pw1"; failed = true; await env.run("renderConnections()");
-  assert.ok(env.nodes.get("host-list").textContent.includes("认证：密钥")); assert.equal(env.nodes.get("host-cred").value, "pw1");
 });
 test("NodeWatch presents human statuses, preserves interval drafts and selects the configured direction", async () => {
   const env = environment(); await env.run("renderNodeWatch()");
@@ -273,6 +213,6 @@ test("channel loads honor section liveness and newest request on the same moved 
 
 (async () => {
   let failures = 0;
-  for (const { name, run } of tests) { try { await run(); console.log("PASS " + name); } catch (error) { failures++; console.error("FAIL " + name); console.error(error); } }
+  for (const { name, run } of tests) { try { await run(); console.log("PASS " + name); } catch (error) { failures++; console.error("FAIL " + name); console.error(error && error.stack ? error.stack : error); } }
   console.log(`${tests.length - failures}/${tests.length} connection UI checks passed`); process.exitCode = failures ? 1 : 0;
 })();

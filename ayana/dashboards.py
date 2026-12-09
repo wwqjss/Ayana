@@ -19,8 +19,8 @@ class PanelError(ValueError):
 
 
 def seed_defaults(conn):
-    """Migration-only initialization. Viewing a dashboard never writes state."""
-    if conn.execute("SELECT 1 FROM agent_settings WHERE key='dashboard_seeded'").fetchone():
+    """Schema-init seeding. Viewing a dashboard never writes state."""
+    if conn.execute("SELECT 1 FROM meta WHERE key='dashboard_seeded'").fetchone():
         return
     presets = [("CPU 使用率", ["cpu"]), ("内存使用率", ["memory"]), ("磁盘使用率", ["disk"]),
                ("负载 1/5/15", ["load1", "load5", "load15"]), ("磁盘读写", ["disk_read", "disk_write"]),
@@ -30,7 +30,7 @@ def seed_defaults(conn):
                   "order": index*10, "width": 1, "enabled": True, "unit": "", "thresholds": {}}
         conn.execute("INSERT INTO dashboard_panels(id,scope,config_json,created_at,updated_at,updated_by) VALUES(?,?,?,?,?,'system')",
                      (new_id("panel"), "global", json.dumps(config, ensure_ascii=False), now(), now()))
-    conn.execute("INSERT INTO agent_settings(key,value,updated_at,updated_by) VALUES('dashboard_seeded','1',?,'system')", (now(),))
+    conn.execute("INSERT INTO meta(key,value) VALUES('dashboard_seeded','1')")
 
 
 class Dashboards:
@@ -48,7 +48,7 @@ class Dashboards:
         if scope != "global" and not self.db.query_one("SELECT 1 FROM assets WHERE id=?", (scope[6:],)):
             raise PanelError("主机不存在")
         kind, source = data.get("kind", "trend"), data.get("source", "metric")
-        if not isinstance(kind,str) or not isinstance(source,str) or kind not in KINDS or source not in {"metric", "check", "promql"}:
+        if not isinstance(kind,str) or not isinstance(source,str) or kind not in KINDS or source not in {"metric", "promql"}:
             raise PanelError("不支持的面板类型或来源")
         keys = data.get("metric_keys", [])
         if not isinstance(keys, list) or len(keys)>6 or any(not isinstance(key,str) or key not in METRICS for key in keys):
@@ -58,10 +58,6 @@ class Dashboards:
         check_id, query = data.get("check_id", ""), data.get("query", "")
         if not isinstance(check_id, str) or not isinstance(query, str) or len(query)>2000:
             raise PanelError("检查或查询格式不正确")
-        if source == "check":
-            check = self.db.query_one("SELECT asset_id FROM checks WHERE id=?", (check_id,))
-            if not check or scope != "asset:"+check["asset_id"]:
-                raise PanelError("检查面板必须属于检查所在的主机")
         if source == "promql" and not query.strip():
             raise PanelError("请填写 PromQL 查询")
         thresholds = data.get("thresholds", {})
@@ -129,12 +125,6 @@ class Dashboards:
         try:
             if config["source"] == "metric":
                 values = [dict((history or {}).get("metrics",{}).get(key) or {"key":key,"label":METRICS[key],"value":None,"state":"no_data","points":[]}) for key in config["metric_keys"]]
-            elif config["source"] == "check":
-                from .business import native_check_items
-                check = self.db.query_one("SELECT * FROM checks WHERE id=? AND asset_id=?",(config["check_id"],asset_id))
-                item = native_check_items([dict(check)])[0] if check else {}
-                state = item.get("state","no_data")
-                values = [{"key":config["check_id"],"label":config["title"],"state":state,"value":1 if state=="ok" else 0 if state in ("bad","fail") else None,"points":[]}]
             else:
                 if not self.prom: raise ValueError("no_prometheus")
                 asset = self.db.query_one("SELECT prom_asset FROM assets WHERE id=?",(asset_id,))

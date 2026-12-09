@@ -2,7 +2,6 @@
 
 不变量：任何未关单不得无声烂掉——超过巡检间隔无实质进展即触发一次复核。
 - 复核 = 重踢恢复证据门（reconcile / on_episode_resolved，绿判可带证据自动收尾）
-        + 只读调查（investigator.offer），不做其他自动处置
 - 纯等待事件不计实质进展，巡检自身的记账同样不计
 - 连续 FRUITLESS_LIMIT 轮无进展：提醒一次并退避（有效间隔 x BACKOFF_FACTOR）
 """
@@ -32,15 +31,14 @@ NOISE_TYPES = (
 
 
 class Watchdog:
-    def __init__(self, db: Database, incidents: Any, *, investigator=None, notifier=None):
+    def __init__(self, db: Database, incidents: Any, *, notifier=None):
         self.db = db
         self.incidents = incidents
-        self.investigator = investigator
         self.notifier = notifier
 
     def interval_sec(self) -> float:
         row = self.db.query_one(
-            "SELECT value FROM agent_settings WHERE key='watchdog_interval_sec'"
+            "SELECT value FROM meta WHERE key='watchdog_interval_sec'"
         )
         try:
             v = float(row["value"]) if row else DEFAULT_INTERVAL_SEC
@@ -113,8 +111,6 @@ class Watchdog:
                 if fruitless + 1 == FRUITLESS_LIMIT:
                     self._notify_stalled(inc, fruitless + 1, at=t)
                 self._reverify(inc_id)
-                if self.investigator is not None:
-                    self.investigator.offer(inc_id)
             except Exception:
                 log.exception("watchdog sweep failed for %s", inc_id)
         return reviewed

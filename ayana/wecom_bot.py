@@ -1,9 +1,8 @@
 """企微智能机器人命令入口：复用 QQBot 业务分发，权限由本渠道管理员身份控制。
 
 统一消息入口（与 QQ 一致）：
-- `@Ayana /cmd` → 斜杠命令
-- `@Ayana -c <host> <cmd>` → 受控命令
-- `@Ayana <自然语言>` → Agent 监控查询
+- `@Ayana /cmd` → 斜杠命令（独立查询脚本，不经过任何模型）
+- `@Ayana -c <host> <cmd>` 与自然语言 → 返回使用提示
 
 同时从收消息帧里提取并登记可推送目标（群 chatid / 单聊 userid），供 Web 勾选。
 入站/回复写入消息记录（可观测）。
@@ -179,7 +178,7 @@ class WeComBot:
                     "· 紧急呼叫 [说明]\n"
                     "· 设置\n"
                     "· AYANA-WATCH-PING <request_id>\n"
-                    "可使用 @Ayana /help 查看当前命令；主机操作请使用 Web 中的 MiMoCode 会话。"
+                    "可使用 @Ayana /help 查看当前查询命令。"
                 )
             elif entry.kind == "slash":
                 reply = await self.qqbot.dispatch(

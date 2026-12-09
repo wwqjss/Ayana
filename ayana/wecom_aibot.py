@@ -346,7 +346,7 @@ class WeComAibotClient:
 
     # ---- send ----
 
-    async def send_text(self, chatid: str, content: str) -> tuple[bool, str]:
+    async def send_text(self, chatid: str, content: str, chat_type: int = 0) -> tuple[bool, str]:
         """主动推送到会话。返回 (ok, err)。
 
         ok=True  → 已收到 errcode=0 回执
@@ -365,16 +365,19 @@ class WeComAibotClient:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         self._pending[rid] = fut
+        body: dict[str, Any] = {
+            "chatid": chatid,
+            "msgtype": "markdown",
+            "markdown": {"content": text},
+        }
+        if chat_type in (1, 2):
+            body["chat_type"] = chat_type
         try:
             await self._send_frame(
                 {
                     "cmd": "aibot_send_msg",
                     "headers": {"req_id": rid},
-                    "body": {
-                        "chatid": chatid,
-                        "msgtype": "markdown",
-                        "markdown": {"content": text},
-                    },
+                    "body": body,
                 }
             )
         except Exception as e:
@@ -419,7 +422,9 @@ class WeComAibotManager:
 
     async def ensure(self, channel_id: str, *, bot_id: str, secret: str, ws_url: str = "") -> None:
         cur = self._clients.get(channel_id)
-        if cur and cur.bot_id == bot_id and cur._secret == secret and cur.status().get("connected"):
+        if cur and cur.bot_id == bot_id and cur._secret == secret:
+            # 同凭据保活复用：重连中重建会把退避清零，订阅帧打爆平台频率保护
+            cur.start()
             return
         if cur:
             await cur.stop()
@@ -451,11 +456,11 @@ class WeComAibotManager:
         for cid in list(self._clients):
             await self.stop(cid)
 
-    async def send_text(self, channel_id: str, chatid: str, content: str) -> tuple[bool, str]:
+    async def send_text(self, channel_id: str, chatid: str, content: str, chat_type: int = 0) -> tuple[bool, str]:
         c = self._clients.get(channel_id)
         if not c:
             return False, "client_not_running"
         try:
-            return await c.send_text(chatid, content)
+            return await c.send_text(chatid, content, chat_type=chat_type)
         except Exception as e:
             return False, f"unknown:{str(e)[:80]}"

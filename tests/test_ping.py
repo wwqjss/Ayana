@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class TestHelp(unittest.TestCase):
     def test_qqbot_has_core_commands(self):
         src = (ROOT / "ayana" / "qqbot.py").read_text(encoding="utf-8")
-        for cmd in ("/ping", "/status", "/investigate", "/approve", "/health"):
+        for cmd in ("/ping", "/status", "/asset", "/incident", "/health"):
             self.assertIn(cmd, src)
 
     def test_no_public_send_route_in_web(self):

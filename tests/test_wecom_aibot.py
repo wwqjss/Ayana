@@ -94,6 +94,34 @@ class TestProtocolFrames(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_send_frame_chat_type_only_when_known(self):
+        async def run():
+            client = WeComAibotClient(bot_id="B", secret="S")
+            ws = FakeWS()
+            client._ws = ws
+            client._authenticated = True
+            sent = []
+
+            async def fake_send(frame):
+                sent.append(frame)
+                rid = frame["headers"]["req_id"]
+                await client._handle_frame(
+                    {"cmd": "ack", "headers": {"req_id": rid}, "errcode": 0}
+                )
+
+            client._send_frame = fake_send
+            await client.send_text("U1", "x")
+            await client.send_text("U1", "x", chat_type=1)
+            await client.send_text("G1", "x", chat_type=2)
+            await client.send_text("U1", "x", chat_type=9)
+            bodies = [f["body"] for f in sent]
+            self.assertNotIn("chat_type", bodies[0])
+            self.assertEqual(bodies[1].get("chat_type"), 1)
+            self.assertEqual(bodies[2].get("chat_type"), 2)
+            self.assertNotIn("chat_type", bodies[3])
+
+        asyncio.run(run())
+
     def test_ack_error_is_retryable(self):
         async def run():
             client = WeComAibotClient(bot_id="B", secret="S")
@@ -159,6 +187,23 @@ class TestProtocolFrames(unittest.TestCase):
             except Exception:
                 pass
             self.assertEqual(mgr.status("ch1").get("state"), "stopped")
+
+        asyncio.run(run())
+
+    def test_manager_ensure_reuses_client_and_preserves_backoff(self):
+        async def run():
+            mgr = WeComAibotManager()
+            try:
+                await mgr.ensure("ch1", bot_id="B", secret="S")
+                c1 = mgr._clients["ch1"]
+                c1._reconnect_try = 5
+                await mgr.ensure("ch1", bot_id="B", secret="S")
+                self.assertIs(mgr._clients["ch1"], c1)
+                self.assertEqual(c1._reconnect_try, 5)
+                await mgr.ensure("ch1", bot_id="B2", secret="S")
+                self.assertIsNot(mgr._clients["ch1"], c1)
+            finally:
+                await mgr.stop_all()
 
         asyncio.run(run())
 
@@ -291,6 +336,62 @@ class TestChannelsAibot(unittest.TestCase):
             self.assertIn("unknown", rows[0]["last_error"])
             # 不应处于 pending 可再自动重试
             self.assertEqual(rows[0]["state"], "failed")
+
+        asyncio.run(run())
+
+    def test_send_resolves_chat_type_from_seen_targets(self):
+        async def run():
+            ch = self.store.create(
+                name="aibot",
+                kind="wecom_aibot",
+                config={"bot_id": "B", "targets": ["u1"]},
+                secret={"bot_id": "B", "secret": "S"},
+            )
+            cid = ch["id"]
+            self.store.record_seen_target(
+                cid, target_id="u1", chattype="single", userid="u1", msgtype="text"
+            )
+            self.store.record_seen_target(
+                cid, target_id="G1", chattype="group", userid="u2", msgtype="text"
+            )
+            captured = []
+
+            class FakeMgr:
+                async def ensure(self, channel_id, *, bot_id, secret, ws_url=""):
+                    return None
+
+                async def send_text(self, channel_id, chatid, content, chat_type=0):
+                    captured.append((chatid, chat_type))
+                    return True, ""
+
+            self.store.set_aibot_manager(FakeMgr())
+            for tgt in ("u1", "G1", "ghost"):
+                ok, err = await self.store.send(cid, "hi", target=tgt)
+                self.assertTrue(ok, err)
+            self.assertEqual(captured, [("u1", 1), ("G1", 2), ("ghost", 0)])
+
+        asyncio.run(run())
+
+    def test_test_maps_846607_to_push_prerequisite_hint(self):
+        async def run():
+            ch = self.store.create(
+                name="aibot",
+                kind="wecom_aibot",
+                config={"bot_id": "B", "targets": ["u1"]},
+                secret={"bot_id": "B", "secret": "S"},
+            )
+
+            class FakeMgr:
+                async def ensure(self, channel_id, *, bot_id, secret, ws_url=""):
+                    return None
+
+                async def send_text(self, channel_id, chatid, content, chat_type=0):
+                    return False, "send_846607: aibot send msg frequency limit exceeded, hint: [1]"
+
+            self.store.set_aibot_manager(FakeMgr())
+            res = await self.store.test(ch["id"], actor="admin")
+            self.assertFalse(res["ok"])
+            self.assertIn("给机器人发一条消息", res["error"])
 
         asyncio.run(run())
 

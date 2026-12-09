@@ -174,9 +174,6 @@ function environment(reply, options = {}) {
   vm.runInContext(app.slice(elStart,elEnd),context);
   const modalStart=app.indexOf("function showModal("),modalEnd=app.indexOf('on("modal-close"',modalStart);
   vm.runInContext(app.slice(modalStart,modalEnd),context);
-  const modelStart=app.indexOf("async function openMimoAdmin("),modelEnd=app.indexOf("/* ---- 全局设置",modelStart);
-  vm.runInContext(app.slice(modelStart,modelEnd),context);
-  vm.runInContext("const realMimoAdmin=openMimoAdmin;openMimoAdmin=async(...args)=>{__modelCall(...args);return realMimoAdmin(...args);};",context);
   vm.runInContext(source,context);
   for(const id of ["settings-btn","chg-pw-btn"]) {
     const prefix='on("'+id+'", "click",';const start=app.indexOf(prefix);const end=app.indexOf("\n",start);
@@ -208,16 +205,6 @@ test("account menu supports Escape without opening settings", async () => {
   assert.equal(env.node("settings-dialog").classList.contains("hidden"),true);
 });
 
-test("settings opens directly on the model form and stays in one window", async () => {
-  const env=environment();await env.run("openSettings('model')");
-  assert.equal(env.node("settings-dialog").classList.contains("hidden"),false);
-  assert.equal(env.node("settings-section-title").textContent,"模型");
-  assert.equal(env.modelCalls.length,1);
-  assert.equal(env.node("modal").classList.contains("hidden"),true);
-  await env.run("openSettings('model')");
-  assert.equal(env.document.querySelectorAll("#settings-dialog").length,1);
-  assert.equal(env.document.querySelectorAll("#settings-section-title").length,1);
-});
 
 test("selected settings navigation stays visible without moving keyboard focus", async () => {
   const env=environment();await env.run("openSettings('profile')");
@@ -298,15 +285,6 @@ test("shared modal removes old footer actions before showing unrelated content",
   }
 });
 
-test("the actual model form uses the embedded host and never fills a saved secret", async () => {
-  const env=environment();await env.run("openSettings('model')");
-  assert.equal(env.node("mimo-model").value,"current-model");
-  assert.equal(env.node("mimo-base-url").value,"https://selected.example.test/v1");
-  assert.equal(env.node("mimo-api-key").value,"");
-  assert.equal(env.node("mimo-api-key").type,"password");
-  assert.equal(env.button("保存并验证","settings-actions")?.textContent,"保存并验证");
-  assert.equal(env.node("modal").classList.contains("hidden"),true);
-});
 
 test("a late skills response cannot overwrite a different settings page", async () => {
   const pending=deferred();const env=environment(call=>call.url==="/api/settings/skills"?pending.promise:undefined);
@@ -397,12 +375,6 @@ test("disabling OTP preserves password whitespace and adopts the new CSRF", asyn
   assert.equal(env.node("security-password").value,"");assert.equal(env.node("security-otp").value,"");
 });
 
-test("unknown skill loading state is never presented as successfully loaded", async () => {
-  const env=environment(call=>call.url==="/api/settings/skills"?{ok:true,message:"实际目录发现",items:[{name:"unknown-skill",description:"test",loaded:null,status:"discovered",source:"MiMoCode",path:"/test/skill/SKILL.md"}],roots:[]}:undefined);
-  await env.run("openSettings('skills')");
-  const body=env.node("settings-content").textContent;assert.ok(body.includes("unknown-skill"));assert.ok(body.includes("加载状态待确认"));assert.ok(!body.includes("已确认加载"));
-  assert.equal(env.calls.filter(call=>call.method!=="GET").length,0);
-});
 
 test("update checks only query the server and never install or open external content automatically", async () => {
   const env=environment(call=>call.url==="/api/settings/updates/check"?{ok:true,result:"available",update_available:true,message:"发现新版本",latest_version:"v0.9.0"}:undefined);
@@ -419,62 +391,11 @@ test("an untrusted project URL cannot become an external project link", async ()
   assert.equal(links[0].rel,"noopener noreferrer");
 });
 
-test("prompt types show their own current content and dirty switching requires consent", async () => {
-  const env=environment();await env.run("openSettings('prompts')");
-  assert.equal(env.node("settings-prompt-text").value,"Investigate carefully.");
-  await env.input("settings-prompt-text","unsaved investigation draft");
-  await env.button("处置提示词").click();
-  assert.equal(env.run("settingsState.promptKey"),"investigation");
-  assert.equal(env.node("modal").classList.contains("hidden"),false);
-  await env.button("继续编辑","modal-actions").click();
-  assert.equal(env.node("settings-prompt-text").value,"unsaved investigation draft");
-  await env.button("处置提示词").click();await env.button("放弃修改","modal-actions").click();await flush();
-  assert.equal(env.run("settingsState.promptKey"),"decision");assert.equal(env.node("settings-prompt-text").value,"Decide carefully.");
-  assert.equal(env.calls.filter(call=>call.method!=="GET").length,0);
-});
 
-test("saving a prompt preserves its exact text and only modifies the selected prompt", async () => {
-  const env=environment();await env.run("openSettings('prompts')");await env.button("处置提示词").click();await flush();
-  const text="  A deliberate plan.\nKeep indentation.  ";await env.input("settings-prompt-text",text);await env.input("settings-prompt-note","test change");
-  await env.button("保存并生效","settings-actions").click();
-  const sent=env.calls.filter(call=>call.method!=="GET");assert.equal(sent.length,1);assert.equal(sent[0].url,"/api/settings/prompts");
-  assert.equal(sent[0].body.key,"decision");assert.equal(sent[0].body.text,text);assert.equal(sent[0].body.change_note,"test change");
-  assert.equal(env.run("settingsState.dirty"),false);assert.ok(env.node("settings-feedback").textContent.includes("下一次"));
-});
 
-test("restoring a prompt uses the selected version and retains the selected prompt type", async () => {
-  const env=environment();await env.run("openSettings('prompts')");await env.button("运维软约束").click();await flush();
-  env.node("settings-prompt-version").value="0";await env.button("恢复此版本").click();
-  const sent=env.calls.find(call=>call.url==="/api/settings/prompts/restore");assert.ok(sent);
-  assert.equal(sent.body.key,"constraints");assert.equal(sent.body.version_id,0);
-  assert.equal(env.run("settingsState.promptKey"),"constraints");assert.equal(env.run("settingsState.dirty"),false);
-});
 
-test("failed prompt saves keep the draft and selected version visible", async () => {
-  const env=environment(call=>call.url==="/api/settings/prompts" && call.body?{ok:false,message:"保存失败，请重试"}:undefined);
-  await env.run("openSettings('prompts')");await env.input("settings-prompt-text","keep this important draft");
-  await env.button("保存并生效","settings-actions").click();
-  assert.equal(env.node("settings-prompt-text").value,"keep this important draft");assert.equal(env.run("settingsState.dirty"),true);
-  assert.equal(env.run("settingsState.busy"),false);assert.ok(env.node("settings-feedback").textContent.includes("保存失败"));
-});
 
-test("the model page has no retired form assistant configuration or legacy usage request", async () => {
-  const env=environment();await env.run("openSettings('model')");
-  await env.input("mimo-model","unsaved-autonomous-model");
-  assert.equal(env.run("settingsState.dirty"),true);assert.equal(env.node("mimo-model").value,"unsaved-autonomous-model");
-  assert.equal(env.node("settings-assist-model"),null);
-  assert.equal(env.calls.filter(call=>call.url==="/api/mimo/provider" && call.body).length,0);
-  assert.equal(env.calls.some(call=>call.url==="/api/settings/global" || call.url.startsWith("/api/autonomy/")),false);
-});
 
-test("saving the autonomous model retains the supported save and verification flow", async () => {
-  const env=environment(call=>call.url==="/api/mimo/provider" && call.body?{ok:true,saved:true,verified:true}:undefined);await env.run("openSettings('model')");
-  await env.input("mimo-model","new-autonomous-model");
-  await env.button("保存并验证","settings-actions").click();
-  assert.equal(env.run("settingsState.dirty"),false);assert.equal(env.node("mimo-model").value,"new-autonomous-model");
-  assert.equal(env.calls.filter(call=>call.url==="/api/settings/global" && call.body).length,0);
-  const sent=env.calls.find(call=>call.url==="/api/mimo/provider" && call.body);assert.equal(sent.body.model,"new-autonomous-model");assert.equal(sent.body.test,true);
-});
 
 test("notification configuration moves the original nodes and returns them without duplicate IDs", async () => {
   const env=environment(),original=env.node("settings-notification-content"),name=env.node("notify-name");
@@ -497,13 +418,12 @@ test("notification configuration moves the original nodes and returns them witho
 
 test("repeated section changes do not accumulate save buttons or duplicate section titles", async () => {
   const env=environment();await env.run("openSettings('profile')");
-  for(const page of ["connections","notifications","about","prompts","model","profile","model"]){
+  for(const page of ["connections","notifications","about","profile"]){
     await env.run(`renderSettingsSection('${page}')`);
     assert.equal(env.document.querySelectorAll("#settings-section-title").length,1);
     assert.equal(env.document.querySelectorAll("#settings-actions").length,1);
     const primary=env.node("settings-actions").querySelectorAll("button.primary");assert.ok(primary.length<=1,page);
   }
-  assert.equal(env.node("settings-actions").querySelectorAll("button").filter(button=>button.textContent==="保存并验证").length,1);
 });
 
 test("canceling dirty logout retains the session and no logout request is sent", async () => {

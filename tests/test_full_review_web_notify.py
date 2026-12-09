@@ -16,7 +16,6 @@ from ayana.incidents import IncidentService
 from ayana.notify import Notifier
 from ayana.access import AccessControl as Policy
 from ayana.qqbot import QQBot
-from ayana.transport import SSHAssetStore
 from ayana.web import WebApp, web
 
 
@@ -28,18 +27,16 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.db.close)
         self.policy = Policy(self.db)
         self.incidents = IncidentService(self.db)
-        self.ssh = SSHAssetStore(self.db)
         for aid in ("a", "b"):
             self.db.execute("INSERT INTO assets(id,display_name,read_alias,write_alias,created_at,updated_at) VALUES(?,?,?,?,?,?)",
                             (aid, aid, aid, aid + "-exec", now(), now()))
             self.db.execute("INSERT INTO incidents(id,title,asset_id,status,stage,created_at,updated_at)"
                             " VALUES(?,?,?,'open','pending',?,?)", ("inc-" + aid, "secret-" + aid, aid, now(), now()))
-            self.ssh.upsert_endpoint(asset_id=aid, role="read", host="host-" + aid, username="root")
         self.sess = {"username": "reader", "is_admin": False}
         actions = SimpleNamespace(get_action=lambda aid: {"id": aid, "asset_id": "b"}, list_actions=lambda **kw: [])
         prom = SimpleNamespace(targets=self.empty_targets)
-        self.app = WebApp(self.db, None, self.policy, self.incidents, None, actions, prom,
-                          static_dir=Path(self.tmp.name), ssh_store=self.ssh)
+        self.app = WebApp(self.db, None, self.policy, self.incidents, prom,
+                          static_dir=Path(self.tmp.name))
         self.app._require_auth = lambda req: self.sess
         self.app._check_csrf = lambda *args: None
         self.app._prom_business_items = self.empty_business
@@ -62,20 +59,15 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
                                (self.app.api_asset_detail, {"asset_id": "b"})):
             response = await handler(self.request(**match))
             self.assertEqual(response.status, 200)
-        req = self.request()
-        req.rel_url.query = {"asset_id": "b"}
-        self.assertEqual((await self.app.api_ssh_endpoints(req)).status, 200)
-        response = await self.app.api_ssh_endpoints(self.request())
-        self.assertEqual({ep["asset_id"] for ep in json.loads(response.body)["endpoints"]}, {"a", "b"})
 
     async def test_reader_cannot_close_incident(self):
         with self.assertRaises(web.HTTPForbidden):
             await self.app.api_incident_close(self.request(inc_id="inc-a"))
         self.assertEqual(self.incidents.get_incident("inc-a")["status"], "open")
 
-    async def test_loops_and_overview_show_registered_assets_to_readers(self):
-        response = await self.app.api_loops(self.request())
-        self.assertEqual({inc["asset_id"] for inc in json.loads(response.body)["loops"]}, {"a", "b"})
+    async def test_incidents_and_overview_show_registered_assets_to_readers(self):
+        response = await self.app.api_incidents(self.request())
+        self.assertEqual({inc["asset_id"] for inc in json.loads(response.body)["incidents"]}, {"a", "b"})
         response = await self.app.api_overview(self.request())
         data = json.loads(response.body)
         self.assertEqual({inc["asset_id"] for inc in data["open_incidents"]}, {"a", "b"})
@@ -90,40 +82,6 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret-b", bot._incident_text("inc-b", actor_type, "unknown"))
             self.assertNotIn("secret-a", bot._status_text(actor_type, "unknown"))
 
-    async def test_terminal_rechecks_live_admin_role_before_input(self):
-        self.sess = {"username": "admin", "is_admin": True}
-        writes, closed, sent = [], [], []
-        app = self.app
-        self_test = self
-        class Socket:
-            def __init__(self, **kwargs):
-                self.closed = False
-            async def prepare(self, req):
-                pass
-            async def send_json(self, data):
-                sent.append(data)
-            async def close(self, **kwargs):
-                self.closed = True
-            def __aiter__(self):
-                return self
-            async def __anext__(self):
-                if self.closed:
-                    raise StopAsyncIteration
-                self_test.sess["is_admin"] = False
-                return SimpleNamespace(type=web.WSMsgType.BINARY, data=b"id\n")
-        tsess = SimpleNamespace(session_id="terminal-1", write=writes.append, alive=lambda: True,
-                                read=lambda: b"", close_reason="", resize=lambda *args: None)
-        async def create(**kwargs):
-            return tsess, {}
-        app.terminal = SimpleNamespace(create=create, close=lambda *args, **kwargs: closed.append(kwargs))
-        app._session = lambda req: self.sess
-        req = self.request()
-        req.rel_url.query = {"asset_id": "a"}
-        with patch.object(web, "WebSocketResponse", Socket):
-            await app.ws_terminal(req)
-        self.assertEqual(writes, [])
-        self.assertTrue(closed)
-        self.assertTrue(any(item.get("error") == "permission_revoked" for item in sent))
 
     def routes(self):
         return SimpleNamespace(list_enabled=lambda: [
@@ -131,40 +89,6 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
             {"id": "c2", "kind": "wecom_aibot", "targets": ["group:1", "group:2"]},
         ])
 
-    async def test_idle_terminal_closes_when_permission_is_revoked(self):
-        self.sess = {"username": "admin", "is_admin": True}
-        closed_event = asyncio.Event()
-        sent, closed = [], []
-        app = self.app
-        self_test = self
-        class Socket:
-            def __init__(self, **kwargs):
-                self.closed = False
-            async def prepare(self, req):
-                pass
-            async def send_json(self, data):
-                sent.append(data)
-                if data.get("type") == "ready":
-                    self_test.sess["is_admin"] = False
-            async def close(self, **kwargs):
-                self.closed = True
-                closed_event.set()
-            def __aiter__(self):
-                return self
-            async def __anext__(self):
-                await closed_event.wait()
-                raise StopAsyncIteration
-        tsess = SimpleNamespace(session_id="idle-terminal", alive=lambda: True, read=lambda: b"", close_reason="")
-        async def create(**kwargs):
-            return tsess, {}
-        app.terminal = SimpleNamespace(create=create, close=lambda *args, **kwargs: closed.append(kwargs))
-        app._session = lambda req: self.sess
-        req = self.request()
-        req.rel_url.query = {"asset_id": "a"}
-        with patch.object(web, "WebSocketResponse", Socket):
-            await asyncio.wait_for(app.ws_terminal(req), timeout=2)
-        self.assertTrue(any(item.get("error") == "permission_revoked" for item in sent))
-        self.assertTrue(any(item.get("reason") == "permission_revoked" for item in closed))
 
     def event(self):
         self.db.event("incident_opened", incident_id="inc-a", payload={"body": "alert"})
@@ -277,6 +201,22 @@ class ReviewWebNotifyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notifier.compensate_missing(), 1)
         self.assertEqual(len(notifier.outbox_summary()), 3)
         self.assertEqual(sum(row["target"] == "user:1" for row in notifier.outbox_summary()), 1)
+
+
+class IncidentWordingTests(unittest.TestCase):
+    def test_notifications_have_one_target_and_current_recovery_wording(self):
+        from ayana.fmt import fmt_incident_open, fmt_incident_resolved
+
+        inc = {"asset_id": "host", "object_id": "nginx",
+               "title": "host / nginx: TargetDown", "created_at": 1,
+               "occurrence_started_at": 100, "resolved_at": 220}
+        opening = fmt_incident_open(inc, refire=True)
+        recovered = fmt_incident_resolved(inc)
+        self.assertIn("再次告警", opening)
+        self.assertIn("服务不可达", opening)
+        self.assertNotIn("不可达", recovered)
+        self.assertEqual(recovered.count("host"), 1)
+        self.assertIn("2 分钟 0 秒", recovered)
 
 
 if __name__ == "__main__":

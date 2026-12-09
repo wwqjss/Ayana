@@ -29,9 +29,9 @@ class RetiredApprovalEntryTests(unittest.TestCase):
                 self.assertEqual(entry.kind, "nl")
 
     def test_help_advertises_current_entry_points(self):
-        self.assertIn("/investigate", HELP)
-        self.assertIn("MiMoCode", HELP)
-        for command in ("-c", "/actions", "/approve", "/reject", "/cancel"):
+        for command in ("/status", "/asset", "/incident", "/help"):
+            self.assertIn(command, HELP)
+        for command in ("-c", "/actions", "/approve", "/reject", "/cancel", "/investigate"):
             self.assertNotIn(command, HELP)
 
 

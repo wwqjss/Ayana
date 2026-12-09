@@ -246,7 +246,7 @@ class TestExporterAvailability(unittest.IsolatedAsyncioTestCase):
 
         async def query(expr):
             if expr.startswith("up{"):
-                if 'job_type="node_exporter"' in expr:
+                if 'job_type=~"node_exporter|vmware_exporter"' in expr:
                     return {"result": [{"metric": {"asset": "EDGE-PROBE", "job": "custom-exporters", "job_type": "node_exporter"}, "value": 0.0}]}
                 return {"result": []}
             if "cpu_seconds_total" in expr:

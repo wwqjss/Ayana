@@ -219,8 +219,6 @@ class PasswordChangeWebTests(unittest.IsolatedAsyncioTestCase):
             None,
             None,
             None,
-            None,
-            None,
             static_dir=static,
             version="test",
         )

@@ -20,15 +20,12 @@ def build(root: Path, output: Path) -> dict:
         raise ValueError('invalid project version')
     files = release_files(root)
     names = {path.relative_to(root).as_posix() for path in files}
-    required = {'ayana/main.py', 'ayana/agent_runtime.py', 'ayana/write_observer.py',
-                'ayana/write_reconcile.py', 'deploy/install.sh',
-                'deploy/installation.py', 'deploy/layout_migration.py', 'deploy/ayana-agent-runtime.service', 'pyproject.toml',
+    required = {'ayana/main.py', 'deploy/install.sh',
+                'deploy/installation.py', 'deploy/ayana.service', 'pyproject.toml',
                 'docs/README.md', 'docs/INSTALL.md', 'docs/CONFIGURATION.md',
-                'docs/OPERATIONS.md', 'docs/TESTING.md', 'docs/mcp-operations.md',
+                'docs/OPERATIONS.md', 'docs/TESTING.md',
                 'ayana/static/index.html', 'ayana/static/app.js', 'ayana/static/app.css',
-                'ayana/static/settings.js', 'ayana/static/workbench.js', 'ayana/static/workbench.css',
-                'ayana/static/terminal_clipboard.js', 'ayana/static/xterm/xterm.js',
-                'ayana/static/xterm/xterm.css', 'ayana/static/xterm/xterm-addon-fit.js'}
+                'ayana/static/settings.js'}
     if missing := required - names:
         raise ValueError(f'incomplete release: {sorted(missing)}')
     manifest = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}

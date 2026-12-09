@@ -1,4 +1,4 @@
-"""Real business observations remain visible independently of Node metrics."""
+﻿"""Real business observations remain visible independently of Node metrics."""
 from __future__ import annotations
 
 import copy
@@ -12,8 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
 
-from ayana.business import host_health_view, native_check_items, native_check_summary, prometheus_checks, required_health
-from ayana.checks import CheckService
+from ayana.business import host_health_view, prometheus_checks, required_health
 from ayana.db import Database
 from ayana.health import apply_required_checks
 from ayana.monitor import HostMonitor
@@ -197,41 +196,9 @@ class PrometheusBusinessTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(errors[0]["message"])
         self.assertEqual(required_health(rows), "collect_error")
 
-    def test_native_state_adapter_is_read_only_and_uses_interval_freshness(self):
-        records = [
-            {"id": "recent", "enabled": True, "last_state": "ok", "last_at": AT - 15, "interval_sec": 60},
-            {"id": "failed", "enabled": True, "last_state": "fail", "last_at": AT - 15, "interval_sec": 60},
-            {"id": "old", "enabled": True, "last_state": "ok", "last_at": AT - 150, "interval_sec": 60},
-            {"id": "slow", "enabled": True, "last_state": "ok", "last_at": AT - 150, "interval_sec": 120},
-            {"id": "disabled", "enabled": False, "last_state": "fail", "last_at": AT - 15},
-            {"id": "waiting", "enabled": True, "last_state": "unknown", "last_at": 0},
-        ]
-        original = copy.deepcopy(records)
-        rows = native_check_items(records)
-        self.assertEqual(records, original)
-        self.assertEqual({row["id"]: row["state"] for row in rows},
-                         {"recent": "ok", "failed": "fail", "old": "stale", "slow": "ok", "disabled": "disabled", "waiting": "no_data"})
-        self.assertTrue(all(row["source"] == "ayana" for row in rows))
-
     def test_only_declared_checks_affect_required_health(self):
         self.assertEqual(required_health([{"required": False, "state": "fail"}]), "")
         self.assertEqual(required_health([{"required": True, "state": "ok"}, {"required": False, "state": "fail"}]), "healthy")
-
-    def test_future_and_nonfinite_native_timestamps_cannot_prove_health(self):
-        records = [{"id": str(index), "enabled": True, "last_state": "ok", "last_at": stamp}
-                   for index, stamp in enumerate((AT + 1, float("nan"), float("inf"), "invalid", -1))]
-        rows = native_check_items(records)
-        self.assertTrue(all(row["state"] == "no_data" for row in rows))
-        self.assertEqual(native_check_summary(rows)["healthy"], 0)
-
-    def test_native_summary_requires_enabled_current_observations(self):
-        for records, expected in (([], "no_data"),
-                                  ([{"enabled": False, "state": "disabled"}], "no_data"),
-                                  ([{"state": "ok"}, {"state": "no_data"}], "no_data"),
-                                  ([{"state": "ok"}, {"state": "stale"}], "stale"),
-                                  ([{"state": "ok"}, {"state": "fail"}], "bad")):
-            with self.subTest(records=records):
-                self.assertEqual(native_check_summary(records)["state"], expected)
 
     async def test_optional_prometheus_errors_are_one_source_notice(self):
         prom = CatalogProm(failures={"probe_success", "mysql_up", "mysql_slave_status_replica_io_running",
@@ -246,9 +213,11 @@ class PrometheusBusinessTest(unittest.IsolatedAsyncioTestCase):
         view = host_health_view(
             prom_items=[{"name": "failed", "state": "fail", "required": True},
                         {"name": "unavailable", "state": "collect_error", "required": True}],
-            native_states=["ok"], metric_state="not_configured")
-        self.assertEqual(view["health_dot"]["state"], "bad")
+            metric_state="not_configured")
+        self.assertEqual(view["health_dot"]["state"], "collect_error")
         self.assertEqual(view["health_dot"]["sources"]["required"], "collect_error")
+        objects = {item["object"]: item["state"] for item in view["health"]["objects"]}
+        self.assertEqual(objects, {"failed": "unhealthy", "unavailable": "unknown"})
 
 
 class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
@@ -262,8 +231,6 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
         for identifier in ("control", "asset-a", "asset-b", "private"):
             self.db.execute("INSERT INTO assets(id,display_name,prom_asset,read_alias,write_alias,enabled,created_at,updated_at) VALUES(?,?,?,?,?,1,1,1)",
                             (identifier, identifier.upper(), identifier, identifier, identifier + "-exec"))
-        self.db.execute("INSERT INTO checks(id,asset_id,name,kind,params_json,interval_sec,last_state,last_at,created_at,updated_at) VALUES('chk_control','control','任务运行程序','service','{\"unit\":\"worker.service\"}',60,'ok',?,1,1)", (AT - 15,))
-        self.transport = SimpleNamespace(probe=AsyncMock(side_effect=AssertionError("monitoring reads must not execute checks")))
         self.policy = Mock()
         self.policy.check.return_value = {"allowed": True}
         self.session = {"username": "reader", "is_admin": False}
@@ -277,11 +244,10 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
             host_overview=AsyncMock(side_effect=lambda identifier: {"asset_id": identifier, "state": "no_data" if identifier == "control" else "ok", "error": "", "metrics": {}}),
             host_history=AsyncMock(side_effect=lambda identifier, range_key: {"asset_id": identifier, "state": "no_data" if identifier == "control" else "ok", "error": "", "metrics": {}}),
         )
-        self.app = WebApp(self.db, None, self.policy, self.incidents, None, self.actions, self.prom,
-                          static_dir=Path(self.tmp.name), checks=CheckService(self.db, self.transport), host_monitor=self.monitor)
+        self.app = WebApp(self.db, None, self.policy, self.incidents, self.prom,
+                          static_dir=Path(self.tmp.name), host_monitor=self.monitor)
         self.app._require_auth = Mock(return_value=self.session)
         self.app._visible_asset_ids = Mock(return_value={"control", "asset-a"})
-        self.app._check_read = Mock(return_value=self.session)
         clock = patch("ayana.business.time.time", return_value=AT)
         clock.start()
         self.addCleanup(clock.stop)
@@ -304,26 +270,11 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
         home = next(row for row in overview["assets"] if row["id"] == identifier)
         return strip, detail, home, overview
 
-    async def test_native_check_survives_absent_node_metrics_without_any_write_or_execution(self):
-        before = self.snapshot()
-        response, payload = await self.get("control")
-        self.assertEqual(response.status, 200)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(len(payload["items"]), 1)
-        row = payload["items"][0]
-        self.assertEqual(row["id"], "chk_control")
-        self.assertEqual(row["source"], "ayana")
-        self.assertEqual(row["state"], "ok")
-        self.assertEqual(self.snapshot(), before)
-        self.transport.probe.assert_not_awaited()
-        self.app.host_monitor.host_overview.assert_not_called()
-
-    async def test_prometheus_failure_keeps_native_rows_and_readable_source_error(self):
+    async def test_prometheus_failure_reports_readable_source_error(self):
         self.prom.failures.add("probe_success")
         before = self.snapshot()
         _, payload = await self.get("control")
-        self.assertEqual(payload["items"][0]["source"], "ayana")
-        self.assertEqual(payload["items"][0]["state"], "ok")
+        self.assertEqual(payload["items"], [])
         self.assertEqual(payload["errors"][0]["source"], "prometheus")
         self.assertIn("Prometheus", payload["errors"][0]["message"])
         self.assertNotIn("simulated", payload["errors"][0]["message"])
@@ -338,16 +289,6 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
         self.policy.check.assert_not_called()
         self.assertEqual(self.snapshot(), before)
 
-    async def test_native_permission_failure_does_not_hide_prometheus_source(self):
-        self.app._check_read.side_effect = web.HTTPForbidden()
-        before = self.snapshot()
-        _, payload = await self.get("asset-a")
-        self.assertEqual([row["source"] for row in payload["items"]], ["prometheus"])
-        self.assertEqual(payload["items"][0]["state"], "ok")
-        self.assertEqual(payload["errors"][0]["source"], "ayana")
-        self.assertIn("权限", payload["errors"][0]["message"])
-        self.assertEqual(self.snapshot(), before)
-
     async def test_invisible_or_missing_asset_cannot_read_any_source(self):
         for identifier, status in (("private", 403), ("does-not-exist", 404)):
             with self.subTest(identifier=identifier):
@@ -357,7 +298,6 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(payload["ok"])
                 self.assertTrue(payload["message"])
                 self.assertEqual(self.prom.calls, [])
-                self.app._check_read.assert_not_called()
                 self.assertEqual(self.snapshot(), before)
 
     async def test_harbor_selector_restores_same_green_state_across_all_views(self):
@@ -369,82 +309,24 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(home["health_dot"]["state"], "ok")
         self.assertEqual(home["business_summary"], {"total": 1, "healthy": 1, "failed": 0, "unknown": 0})
         self.assertEqual(self.snapshot(), before)
-        self.transport.probe.assert_not_awaited()
 
-    async def test_control_native_business_is_visible_in_home_without_node_metrics(self):
-        before = self.snapshot()
-        _, business = await self.get("control")
-        strip, detail, home, _ = await self.observed_states("control")
-        self.assertEqual(business["items"][0]["state"], "ok")
-        self.assertEqual(strip["metric_state"], "no_data")
-        for health in (strip["health"], detail["health"], home["health_dot"]):
-            self.assertEqual(health["state"], "ok")
-            self.assertEqual(health["label"], "原生检查正常")
-            self.assertEqual(health["source"], "native")
-            self.assertEqual(health["sources"]["checks"], ["ok"])
-        self.assertEqual(home["business_summary"], {"total": 1, "healthy": 1, "failed": 0, "unknown": 0})
-        self.assertEqual(self.snapshot(), before)
-
-    async def test_native_health_keeps_optional_metrics_missing_without_fake_values(self):
-        self.prom.failures.update({"probe_success", "mysql_up", "mysql_slave_status_replica_io_running",
-                                   "mysql_slave_status_replica_sql_running"})
-        self.monitor.hosts_status.side_effect = lambda assets: [
-            {"asset_id": asset["id"], "state": "collect_error", "error": "upstream failed", "summary": {"cpu": None}}
-            for asset in assets]
-        self.monitor.host_overview.side_effect = lambda identifier: {
-            "asset_id": identifier, "state": "collect_error", "error": "upstream failed",
-            "metrics": {"cpu": {"value": None, "state": "collect_error"},
-                        "memory": {"value": None, "state": "collect_error"}}}
-        before = self.snapshot()
-        strip, detail, home, _ = await self.observed_states("control")
-        for health in (strip["health"], detail["health"], home["health_dot"]):
-            self.assertEqual(health["state"], "ok")
-            self.assertEqual(health["sources"]["metric"], "collect_error")
-        for data in (strip, detail):
-            self.assertEqual(data["native_summary"]["healthy"], 1)
-            self.assertEqual(data["native_summary"]["fresh"], 1)
-            self.assertEqual(data["overall"], data["health"])
-            self.assertEqual(data["monitor_sources"]["prometheus"]["state"], "collect_error")
-            self.assertEqual(len(data["warnings"]), 1)
-            self.assertFalse(data["warnings"][0]["fatal"])
-        self.assertIsNone(strip["summary"]["cpu"])
-        for metric in ("cpu", "memory"):
-            self.assertIsNone(detail["overview"]["metrics"][metric]["value"])
-            self.assertEqual(detail["overview"]["metrics"][metric]["state"], "collect_error")
-        self.assertEqual(self.snapshot(), before)
-
-    async def test_native_fail_unknown_stale_and_disabled_never_render_green(self):
-        for state, stamp, enabled, expected in (("fail", AT - 15, 1, "bad"),
-                                                 ("ok", 0, 1, "no_data"),
-                                                 ("ok", AT - 150, 1, "warn"),
-                                                 ("ok", AT - 15, 0, "no_data")):
-            with self.subTest(state=state, stamp=stamp, enabled=enabled):
-                self.db.execute("UPDATE checks SET last_state=?,last_at=?,enabled=? WHERE id='chk_control'", (state, stamp, enabled))
-                self.app._overview_cache = None
-                strip, detail, home, _ = await self.observed_states("control")
-                for health in (strip["health"], detail["health"], home["health_dot"]):
-                    self.assertEqual(health["state"], expected)
-                    self.assertNotEqual(health["cls"], "ok")
-                self.assertEqual(detail["native_summary"]["enabled"], enabled)
-
-    async def test_resource_provider_crash_keeps_native_api_available(self):
+    async def test_resource_provider_crash_keeps_api_available(self):
         self.monitor.hosts_status.side_effect = RuntimeError("metrics service unavailable")
         self.monitor.host_overview.side_effect = RuntimeError("metrics service unavailable")
         self.monitor.host_history.side_effect = RuntimeError("metrics service unavailable")
         hosts = await self.app.api_monitor_hosts(SimpleNamespace())
-        detail = await self.app.api_monitor_host(SimpleNamespace(match_info={"asset_id": "control"}, rel_url=SimpleNamespace(query={})))
+        detail = await self.app.api_monitor_host(SimpleNamespace(match_info={"asset_id": "asset-a"}, rel_url=SimpleNamespace(query={})))
         self.assertEqual(hosts.status, 200)
         self.assertEqual(detail.status, 200)
-        host = next(item for item in json.loads(hosts.body)["hosts"] if item["asset_id"] == "control")
+        host = next(item for item in json.loads(hosts.body)["hosts"] if item["asset_id"] == "asset-a")
         payload = json.loads(detail.body)
-        self.assertEqual(host["health"]["state"], "ok")
-        self.assertEqual(payload["health"]["state"], "ok")
+        self.assertEqual(host["health"]["state"], "collect_error")
+        self.assertEqual(payload["health"]["state"], "collect_error")
         self.assertEqual(payload["overview"]["metrics"], {})
         self.assertEqual(payload["history"]["metrics"], {})
         self.assertEqual(payload["monitor_sources"]["prometheus"]["history_state"], "collect_error")
-        self.transport.probe.assert_not_awaited()
 
-    async def test_known_resource_failure_or_current_alert_still_overrides_native_green(self):
+    async def test_known_resource_failure_or_current_alert_still_overrides_green_checks(self):
         for source in ("resource", "alert"):
             with self.subTest(source=source):
                 self.monitor.hosts_status.side_effect = lambda assets: [
@@ -453,11 +335,11 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
                 self.monitor.host_overview.side_effect = lambda identifier: {
                     "asset_id": identifier, "state": "bad" if source == "resource" else "no_data", "error": "", "metrics": {}}
                 self.app._overview_cache = None
+                self.app._business_cache = {}
                 with patch.object(self.app, "_monitor_firing", return_value={"control": ["critical"]} if source == "alert" else {}):
                     strip, detail, home, _ = await self.observed_states("control")
                 for health in (strip["health"], detail["health"], home["health_dot"]):
                     self.assertEqual(health["state"], "bad")
-                self.assertEqual(detail["native_summary"]["healthy"], 1)
 
     async def test_proxy_sample_times_and_missing_service_have_consistent_all_view_states(self):
         self.app._visible_asset_ids.return_value = {"asset-b"}
@@ -492,17 +374,61 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovered_nonrequired_probe_enters_home_summary_health_and_ratio(self):
         self.prom.samples.append(sample(asset="control", service="application-health", value=0))
+        # 主机中性化（全部未观测），聚焦探测项进「业务检查」行的计数
+        self.monitor.hosts_status.side_effect = lambda assets: [
+            {"asset_id": asset["id"], "state": "no_data", "error": "", "summary": {}} for asset in assets]
+        self.app._overview_cache = None
+        self.app._business_cache = {}
         before = self.snapshot()
         strip, detail, home, overview = await self.observed_states("control")
         self.assertEqual(strip["health"]["state"], "bad")
         self.assertEqual(detail["health"]["state"], "bad")
         self.assertEqual(home["health_dot"]["state"], "bad")
-        self.assertEqual(home["business_summary"], {"total": 2, "healthy": 1, "failed": 1, "unknown": 0})
+        self.assertEqual(home["business_summary"], {"total": 1, "healthy": 0, "failed": 1, "unknown": 0})
         sources = {source["key"]: source for source in overview["health_ratio"]["sources"]}
-        self.assertEqual(sources["metrics"]["total"], 2)
-        self.assertEqual(sources["metrics"]["healthy"], 1)
-        self.assertEqual(sources["checks"]["total"], 1)
+        self.assertEqual(sources["metrics"]["total"], 0)
+        self.assertEqual(sources["checks"]["total"], 2)
+        self.assertEqual(sources["checks"]["healthy"], 1)
         self.assertEqual(self.snapshot(), before)
+
+    async def test_host_basic_resources_alone_produce_health_percentage(self):
+        self.prom.samples = []
+        self.monitor.hosts_status.side_effect = lambda assets: [
+            {"asset_id": asset["id"], "state": "ok", "error": "", "summary": {}} for asset in assets]
+        self.app._overview_cache = None
+        self.app._business_cache = {}
+        overview = json.loads((await self.app.api_overview(SimpleNamespace())).body)
+        ratio = overview["health_ratio"]
+        sources = {source["key"]: source for source in ratio["sources"]}
+        self.assertEqual(sources["metrics"], {"key": "metrics", "label": "主机状态采集", "code": "MELCHIOR-1",
+                                              "healthy": 2, "total": 2, "state": "ok"})
+        # 主机观测构成观测依据：无 firing → 告警面 1/1 正常
+        self.assertEqual((sources["alerts"]["healthy"], sources["alerts"]["total"]), (1, 1))
+        self.assertEqual(ratio["label"], "100%")
+
+    async def test_host_basic_resource_problem_drags_percentage(self):
+        self.prom.samples = []
+        self.monitor.hosts_status.side_effect = lambda assets: [
+            {"asset_id": asset["id"], "state": "bad" if asset["id"] == "control" else "ok",
+             "error": "", "summary": {}} for asset in assets]
+        self.app._overview_cache = None
+        self.app._business_cache = {}
+        ratio = json.loads((await self.app.api_overview(SimpleNamespace())).body)["health_ratio"]
+        sources = {source["key"]: source for source in ratio["sources"]}
+        self.assertEqual((sources["metrics"]["healthy"], sources["metrics"]["total"]), (1, 2))
+        self.assertEqual((ratio["healthy"], ratio["total"]), (2, 3))
+        self.assertEqual(ratio["label"], "66.7%")
+
+    async def test_unobserved_host_stays_out_of_percentage(self):
+        self.prom.samples = []
+        self.app._overview_cache = None
+        self.app._business_cache = {}
+        # 默认桩：control=no_data（未观测）、asset-a=ok
+        ratio = json.loads((await self.app.api_overview(SimpleNamespace())).body)["health_ratio"]
+        sources = {source["key"]: source for source in ratio["sources"]}
+        self.assertEqual(sources["metrics"]["total"], 1)
+        self.assertEqual(sources["metrics"]["healthy"], 1)
+        self.assertEqual(ratio["label"], "100%")
 
     async def test_home_cache_rechecks_visible_asset_set_before_returning_data(self):
         before = self.snapshot()

@@ -39,25 +39,8 @@ def _severity_higher(a: str, b: str) -> str:
 class IncidentService:
     def __init__(self, db: Database):
         self.db = db
-        self.session_bridge = None  # P2 薄桥，可选注入；不引入新自治
-        self.auto_investigator = None  # P4.3 只读调查，可选注入
         self.prom = None  # 恢复证据评估（可选注入）；缺失时视为证据不足
         self.notifier = None  # 通知出口（可选注入）；缺失时事件仅落库
-
-    def _touch_session(self, inc_id: str, generation: int | None = None) -> None:
-        """挂上调查 Session（P2）。桥缺失/失败不影响事件主流程。"""
-        if not self.session_bridge or not inc_id:
-            return
-        try:
-            self.session_bridge.ensure_session(inc_id, generation=generation)
-        except Exception:
-            log.warning("ensure_session failed for %s", inc_id, exc_info=True)
-        # P4.3：只读调查排队（非阻塞、失败不影响告警）
-        if self.auto_investigator is not None:
-            try:
-                self.auto_investigator.offer(inc_id, generation=generation)
-            except Exception:
-                log.warning("auto_investigator offer failed for %s", inc_id, exc_info=True)
 
     def upsert_from_episode(self, episode_id: str) -> str:
         ep = self.db.query_one("SELECT * FROM alert_episodes WHERE id=?", (episode_id,))
@@ -84,7 +67,7 @@ class IncidentService:
             same_obj = (r["object_id"] or "") == object_id
             recent = (now() - (r["updated_at"] or 0)) < RECURRENCE_WINDOW
             if same_obj and (recent or r["status"] == "open"):
-                chosen = r
+                chosen = dict(r)
                 break
         if not chosen:
             # 复发：按 asset + object 精确查（不用先 LIMIT 1 再比 object）
@@ -95,7 +78,7 @@ class IncidentService:
                 (asset_id, object_id, now() - RECURRENCE_WINDOW),
             )
             if r2:
-                chosen = r2
+                chosen = dict(r2)
         if chosen and chosen["status"] == "open":
             inc_id = chosen["id"]
             # 合并：严重性取当前代次有效告警中的最高级别
@@ -121,7 +104,6 @@ class IncidentService:
                 },
             )
             self._bind_event_episode(episode_id, inc_id)
-            self._touch_session(inc_id)
             return inc_id
         if chosen and chosen["status"] in ("resolved", "closed"):
             # 复发 → 新 generation
@@ -157,7 +139,6 @@ class IncidentService:
                         refire=True,
                     )
                 except Exception:
-                    log.warning("fmt_incident_open failed for %s", inc_id, exc_info=True)
                     body = f"告警复发\n{asset_id}/{object_id}: {alertname}"
                 conn.execute(
                     "INSERT INTO events(incident_id, episode_id, at, type, title, payload_json)"
@@ -176,7 +157,6 @@ class IncidentService:
                      )),
                 )
             self._bind_event_episode(episode_id, inc_id)
-            self._touch_session(inc_id)
             return inc_id
         inc_id = new_id("inc")
         title = f"{asset_id or 'unknown'} / {object_id or alertname}: {alertname}"
@@ -207,7 +187,6 @@ class IncidentService:
                  )),
             )
         self._bind_event_episode(episode_id, inc_id)
-        self._touch_session(inc_id)
         return inc_id
 
     def _bind_event_episode(self, episode_id: str, inc_id: str) -> None:
@@ -307,12 +286,6 @@ class IncidentService:
         """按故障类型匹配验证契约，评估新鲜恢复证据。"""
         from .verify_profiles import recovery_evidence_contract
 
-        if ep.get("source_id") == "ayana_check":
-            from .checks import check_recovery_evidence
-            incident = self.db.query_one("SELECT generation FROM incidents WHERE id=?", (ep.get("incident_id"),))
-            if not incident:
-                return {"verdict": "none", "reason": "incident_missing"}
-            return check_recovery_evidence(self.db, ep, int(incident["generation"] or 1))
         contract = recovery_evidence_contract(
             alertname=ep.get("alertname") or "",
             problem_family=ep.get("problem_family") or "",
@@ -409,56 +382,6 @@ class IncidentService:
             except Exception:  # noqa: BLE001
                 log.warning("notify agent_escalated failed for %s", inc_id, exc_info=True)
 
-    def _recorded_recovery_evidence(self, inc_id: str, gen: int, ep: dict, contract: Any) -> dict:
-        """A passed action is evidence only for its exact recovery contract and target."""
-        from .actions import action_generation_block
-        from .prom import evaluate_recovery_samples
-
-        evaluated_at = now()
-        for verification in self.db.query(
-            "SELECT * FROM verifications WHERE incident_id=? AND status='passed'"
-            " AND generation=? AND profile_id=? AND finished_at>=? ORDER BY finished_at DESC",
-            (inc_id, gen, contract.id, evaluated_at - 120),
-        ):
-            try:
-                evidence = json.loads(verification["evidence_json"] or "{}")
-                action = self.db.query_one("SELECT * FROM actions WHERE id=?", (verification["action_id"],))
-                if (not action or action["state"] != "success" or action["incident_id"] != inc_id
-                        or action_generation_block(self.db, action) is not None
-                        or evidence.get("profile_id") != contract.id
-                        or evidence.get("generation") != gen
-                        or evidence.get("asset") != ep["asset_id"]
-                        or evidence.get("service") != ep["object_id"]
-                        or evidence.get("action_id") != action["id"]
-                        or float(verification["finished_at"]) > evaluated_at + 1):
-                    continue
-                checks = []
-                for check in contract.checks:
-                    if check.get("optional"):
-                        continue
-                    selector = dict(check.get("selector") or {})
-                    selector.update(asset=ep["asset_id"], service=ep["object_id"])
-                    samples = evidence.get("samples") or []
-                    # Existing service verifications use the dedicated probe source.
-                    # Multi-metric contracts additionally require the metric identity.
-                    if contract.id != "svc.recover":
-                        samples = [s for s in samples if (s.get("metric") or {}).get("__name__") == check["metric"]]
-                    start = float(evidence.get("baseline") or 0) + float(contract.warmup_sec)
-                    samples = [s for s in samples if float(s.get("sample_at") or 0) >= start]
-                    checks.append(evaluate_recovery_samples(
-                        samples, selector=selector, success_value=float(check.get("success_value", 1)),
-                        evaluated_at=evaluated_at, continuous_success_sec=contract.continuous_success_sec,
-                        max_sample_gap_sec=contract.max_sample_gap_sec,
-                    ))
-                if checks and all(check["verdict"] == "green" for check in checks):
-                    return {"verdict": "green", "contract": contract.id,
-                            "source": "verification_passed", "verification_id": verification["id"],
-                            "generation": gen, "asset": ep["asset_id"], "service": ep["object_id"],
-                            "checks": checks}
-            except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
-                continue
-        return {"verdict": "none", "contract": contract.id}
-
     def _incident_recovery_evidence(self, inc_id: str, gen: int) -> dict:
         """All current failure contracts must have evidence; one healthy sibling is insufficient."""
         from .verify_profiles import recovery_evidence_contract
@@ -470,15 +393,13 @@ class IncidentService:
             if not self.episode_is_current(inc_id, ep):
                 continue
             contract = recovery_evidence_contract(alertname=ep["alertname"] or "", problem_family=ep["problem_family"] or "")
-            source_check = ep.get("source_id") == "ayana_check"
-            key = (("ayana_check", ep["id"]) if source_check else
-                   (contract.id if contract else "", ep["asset_id"], ep["object_id"]))
+            key = (contract.id if contract else "", ep["asset_id"], ep["object_id"])
             if key in seen:
                 continue
             seen.add(key)
             if not ep["asset_id"]:
                 evidence = {"verdict": "none", "reason": "unbound_target"}
-            elif ep["object_id"] or source_check or (contract and contract.object_kind == "host"):
+            elif ep["object_id"] or (contract and contract.object_kind == "host"):
                 evidence = self._recovery_evidence(ep)
             elif contract is None:
                 # 无契约且无对象：诚实判不可验证，走 no_contract 关单出口，
@@ -486,9 +407,6 @@ class IncidentService:
                 evidence = {"verdict": "no_contract", "contract": ""}
             else:
                 evidence = {"verdict": "none", "reason": "unbound_target"}
-            # Fresh negative observations override a previously passed verification.
-            if contract is not None and evidence.get("verdict") == "none":
-                evidence = self._recorded_recovery_evidence(inc_id, gen, ep, contract)
             checks.append({"episode_id": ep["id"], **evidence})
         verdicts = [check.get("verdict") for check in checks]
         verdict = ("red" if "red" in verdicts else "no_contract" if "no_contract" in verdicts
@@ -522,7 +440,6 @@ class IncidentService:
                       asset_id="", object_id=inc_id,
                       detail={"reason": reason or "no_recovery_contract"},
                       incident_id=inc_id, channel="system")
-        self._advance_archive_countdown(inc_id)
 
     def _force_recovered(
         self, inc_id: str, *, episode_id: str = "", evidence: dict | None = None,
@@ -554,45 +471,7 @@ class IncidentService:
                 (t, t, inc_id),
             )
             self.ensure_recovery_event(inc_id, episode_id=episode_id, evidence=evidence)
-            # The incident, evidence event and current loop close commit together.
-            from .ops_loop import close_recovered as loop_close_recovered
-            loop_close_recovered(self.db, inc_id, generation=gen,
-                                 result="recovered", evidence=evidence)
-        self._cancel_pending_proposals(inc_id, "target_recovered")
-        self._advance_archive_countdown(inc_id)
         return {"ok": True, "status": "resolved", "outcome": "recovered", "generation": gen}
-
-    def _advance_archive_countdown(self, inc_id: str) -> None:
-        """终态转换后重算会话归档条件；桥缺失不影响事件主流程。"""
-        if not self.session_bridge:
-            return
-        try:
-            self.session_bridge.close_session(inc_id)
-        except Exception:
-            log.warning("archive countdown advance failed for %s", inc_id, exc_info=True)
-
-    def _cancel_pending_proposals(self, inc_id: str, reason: str) -> int:
-        """终态撤销尚未派发的操作；已批准也不能在恢复后继续执行。"""
-        t = now()
-        n = 0
-        rows = self.db.query(
-            "SELECT id FROM actions WHERE incident_id=? AND state IN ('proposed','approved')", (inc_id,)
-        )
-        for r in rows:
-            cur = self.db.execute(
-                "UPDATE actions SET state='cancelled', finished_at=?, result_detail=?"
-                " WHERE id=? AND state IN ('proposed','approved')",
-                (t, f"stale:{reason}", r["id"]),
-            )
-            if cur and cur.rowcount:
-                n += 1
-                self.db.event(
-                    "action_cancelled",
-                    f"stale proposal cancelled {r['id']}",
-                    incident_id=inc_id,
-                    payload={"action_id": r["id"], "reason": reason},
-                )
-        return n
 
     def bump_generation(self, inc_id: str) -> int:
         with self.db.tx() as conn:
@@ -612,7 +491,6 @@ class IncidentService:
                     json.dumps({"generation": gen}, ensure_ascii=False),
                 ),
             )
-        self._touch_session(inc_id, generation=gen)
         return gen
 
     def close_manual(
@@ -643,17 +521,7 @@ class IncidentService:
                 (inc_id, t, "incident_closed", f"manual close: {reason}",
                  json.dumps({"reason": reason, "outcome": "closed_unverified"}, ensure_ascii=False)),
             )
-        self._cancel_pending_proposals(inc_id, "manual_close")
-        self._close_session_quiet(inc_id)
         return {"ok": True, "outcome": "closed_unverified"}
-
-    def _close_session_quiet(self, inc_id: str) -> None:
-        if not self.session_bridge:
-            return
-        try:
-            self.session_bridge.close_session(inc_id, reason="incident_closed")
-        except Exception:
-            log.warning("close_session failed for %s", inc_id, exc_info=True)
 
     def set_need_human(self, inc_id: str, reason: str) -> None:
         # 兼容旧字段，同时保存并行义务；一次新的等待批准不能覆盖别的人工任务。
@@ -682,78 +550,6 @@ class IncidentService:
             (now(), inc_id),
         )
 
-    def resume_autonomy(self, inc_id: str, *, actor: str = "web") -> dict[str, Any]:
-        """人工处理后恢复自治：清 need_human、换代重置处置预算、重新入队调查。
-
-        换代即重置 OpsLoop/调查计数（新代不机械重试旧方案）；历史事件与审计保留。
-        """
-        with self.db.tx() as conn:
-            row = conn.execute(
-                "SELECT * FROM incidents WHERE id=?", (inc_id,)
-            ).fetchone()
-            if not row:
-                return {"ok": False, "error": "not_found"}
-            if row["status"] != "open":
-                return {"ok": False, "error": "incident_not_open"}
-            t = now()
-            gen = int(row["generation"] or 1) + 1
-            conn.execute(
-                "UPDATE incidents SET need_human=0, need_human_reason='', stage='pending',"
-                " generation=?, updated_at=? WHERE id=?",
-                (gen, t, inc_id),
-            )
-            conn.execute(
-                "INSERT INTO events(incident_id, at, type, title, payload_json) VALUES(?,?,?,?,?)",
-                (inc_id, t, "incident_resume_autonomy",
-                 f"人工确认后恢复自治（generation {gen}）",
-                 json.dumps({"actor": actor, "generation": gen,
-                             "previous_need_human_reason": row["need_human_reason"] or ""},
-                            ensure_ascii=False)),
-            )
-            conn.execute(
-                "INSERT INTO audit_log(at, actor_type, actor_id, entry, asset_id, object_id,"
-                " detail_json, incident_id, channel) VALUES(?,?,?,?,?,?,?,?,?)",
-                (t, "web_user", actor, "incident_resume_autonomy",
-                 row["asset_id"] or "", inc_id,
-                 json.dumps({"generation": gen}, ensure_ascii=False), inc_id, "web"),
-            )
-        queued = {}
-        if self.auto_investigator is not None:
-            try:
-                queued = self.auto_investigator.offer(inc_id, generation=gen) or {}
-            except Exception as exc:  # noqa: BLE001 — 恢复不因排队失败而回滚
-                queued = {"ok": False, "error": str(exc)[:120]}
-        return {"ok": True, "incident_id": inc_id, "generation": gen,
-                "need_human": False, "queued": queued}
-
-
-    def clear_awaiting_approval(self, inc_id: str, action_id: str) -> None:
-        self.clear_action_obligation(inc_id, action_id)
-
-    def clear_action_obligation(self, inc_id: str, action_id: str, kind: str = "awaiting_approval") -> None:
-        """只清除已经决定的这个提案的义务，保留其他人工处理原因。"""
-        if not inc_id:
-            return
-        prefix = f"{kind}:{action_id}"
-        with self.db.tx() as conn:
-            row = conn.execute(
-                "SELECT need_human_reason, stage FROM incidents WHERE id=?", (inc_id,)
-            ).fetchone()
-            if not row:
-                return
-            reasons = [s for s in (row["need_human_reason"] or "").splitlines() if s]
-            remaining = [s for s in reasons if s.split(maxsplit=1)[0] != prefix]
-            if remaining == reasons:
-                return
-            stage = row["stage"]
-            if stage in ("awaiting_approval", "need_human"):
-                stage = "need_human" if remaining else "pending"
-            conn.execute(
-                "UPDATE incidents SET need_human=?, need_human_reason=?, stage=?, updated_at=?"
-                " WHERE id=?",
-                (int(bool(remaining)), "\n".join(remaining), stage, now(), inc_id),
-            )
-
     def source_block_reason(self, inc_id: str) -> str:
         """自动恢复的来源闸；无告警来源的人工事件仍可由其他契约约束。"""
         row = self.db.query_one(
@@ -769,16 +565,7 @@ class IncidentService:
         return f"unhealthy_source:{row['id']}:{row['source_health']}"
 
     def has_blocking_obligations(self, inc_id: str, *, include_proposed: bool = False) -> bool:
-        """自动恢复阻塞判定单点（P1-2）。
-
-        以 incidents.reconcile 的阻塞集合为准：
-        - firing episodes
-        - actions: unknown/dispatched 或 success 且有待验证
-        - pending verifications
-        - need_human
-
-        include_proposed=True 时（exttx 语义）额外把 proposed/approved 也视为阻塞。
-        """
+        """自动恢复阻塞判定：firing episodes 或 need_human 视为阻塞。"""
         if not inc_id:
             return False
         row = self.db.query_one(
@@ -787,80 +574,14 @@ class IncidentService:
         )
         if row and int(row["n"] or 0) > 0:
             return True
-        if include_proposed:
-            row = self.db.query_one(
-                "SELECT COUNT(*) AS n FROM actions WHERE incident_id=?"
-                " AND state IN ('unknown','dispatched','proposed','approved')",
-                (inc_id,),
-            )
-        else:
-            row = self.db.query_one(
-                "SELECT COUNT(*) AS n FROM actions WHERE incident_id=?"
-                " AND (state IN ('unknown','dispatched')"
-                "  OR (state='success' AND id IN (SELECT action_id FROM verifications"
-                "      WHERE status='pending')))",
-                (inc_id,),
-            )
-        if row and int(row["n"] or 0) > 0:
-            return True
-        row = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM verifications WHERE incident_id=? AND status='pending'",
-            (inc_id,),
-        )
-        if row and int(row["n"] or 0) > 0:
-            return True
         inc = self.db.query_one("SELECT need_human FROM incidents WHERE id=?", (inc_id,))
         return bool(inc and inc["need_human"])
-
-    def object_actions_locked(self, asset_id: str, object_id: str, *, exclude: str = "") -> bool:
-        """对象上是否存在未了结写操作（object lock / no-replay）。"""
-        row = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM actions"
-            " WHERE asset_id=? AND object_id=? AND id != ?"
-            " AND (state IN ('unknown','dispatched')"
-            "  OR (state='success' AND id IN (SELECT action_id FROM verifications"
-            "      WHERE status='pending')))",
-            (asset_id, object_id, exclude),
-        )
-        return bool(row and int(row["n"] or 0) > 0)
 
     def set_stage(self, inc_id: str, stage: str, note: str = "") -> None:
         self.db.execute(
             "UPDATE incidents SET stage=?, updated_at=? WHERE id=?", (stage, now(), inc_id)
         )
         self.db.event("stage_changed", note or stage, incident_id=inc_id, payload={"stage": stage})
-
-    def on_verification_finished(
-        self, inc_id: str, action_id: str, verification_id: str, generation: int, status: str,
-        *, reason: str = "",
-    ) -> dict[str, Any]:
-        """验证只提交本代证据；生命周期统一在这里收敛。
-
-        迟到结果保留在 verifications，不得污染新代次、人工关闭或来源确认的恢复。
-        当前代验证不通过仍需人工，避免对同一故障无限重启。
-        """
-        row = self.db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,))
-        if not row:
-            return {"ok": False, "error": "not_found"}
-        if int(row["generation"] or 1) != generation:
-            return {"ok": True, "skipped": "stale_generation"}
-        if row["status"] == "closed" or (
-            row["status"] == "resolved" and row["resolution_basis"] == "target_recovered"
-        ):
-            return {"ok": True, "skipped": "terminal_incident"}
-        if status in ("failed", "inconclusive", "unknown"):
-            self.db.execute(
-                "UPDATE incidents SET stage='need_human',"
-                " status=CASE WHEN status='resolved' THEN 'open' ELSE status END,"
-                " resolved_at=CASE WHEN status='resolved' THEN NULL ELSE resolved_at END,"
-                " outcome=CASE WHEN status='resolved' THEN 'unrecovered' ELSE outcome END,"
-                " updated_at=? WHERE id=?",
-                (now(), inc_id),
-            )
-            self.set_need_human(inc_id, reason or f"verify_{status}:{verification_id}")
-        elif status == "passed":
-            self.clear_awaiting_approval(inc_id, action_id)
-        return self.reconcile(inc_id, resolution_basis=f"verification:{verification_id}")
 
     # ---- 唯一收敛 ----
 
@@ -879,56 +600,16 @@ class IncidentService:
             return {"ok": True, "status": "resolved", "stage": "done", "outcome": "recovered",
                     "generation": gen, "blocked": [], "resolution_basis": "target_recovered"}
 
-        # 兼容修复前遗留的等待批准标志，只用当前代次的决定/通过证据核销对应义务。
-        generation = self.db.query_one(
-            "SELECT at FROM events WHERE incident_id=? AND type IN"
-            " ('generation_bumped','incident_reopened','incident_opened')"
-            " ORDER BY id DESC LIMIT 1", (inc_id,),
-        )
-        if (generation or gen == 1) and inc.get("need_human") and "awaiting_approval:" in (inc.get("need_human_reason") or ""):
-            decided = self.db.query(
-                "SELECT a.* FROM actions a WHERE a.incident_id=?"
-                " AND a.state IN ('approved','dispatched','success','failure','unknown','cancelled','expired','rejected')"
-                " AND (a.approved_at IS NOT NULL OR a.state IN ('cancelled','expired','rejected')"
-                " OR EXISTS (SELECT 1 FROM verifications v WHERE v.action_id=a.id"
-                " AND v.status='passed' AND (v.generation IS NULL OR v.generation=?)))",
-                (inc_id, gen),
-            )
-            from .actions import action_generation_block
-            for action in decided:
-                if action_generation_block(self.db, action) is None:
-                    self.clear_awaiting_approval(inc_id, action["id"])
-            inc = dict(self.db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,)))
-
         firing = self.db.query_one(
             "SELECT COUNT(*) AS n FROM alert_episodes WHERE incident_id=? AND status='firing'",
             (inc_id,),
         )
         n_firing = int(firing["n"] if firing else 0)
 
-        # 仅当前 generation 的 Action/Verification 参与恢复结论
-        unknown = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM actions WHERE incident_id=? AND state IN ('unknown','dispatched')",
-            (inc_id,),
-        )
-        n_unknown = int(unknown["n"] if unknown else 0)
-        pending_ver = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM verifications WHERE incident_id=? AND status='pending'"
-            " AND (generation IS NULL OR generation=?)",
-            (inc_id, gen),
-        )
-        n_pending = int(pending_ver["n"] if pending_ver else 0)
-        passed = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM verifications WHERE incident_id=? AND status='passed'"
-            " AND (generation IS NULL OR generation=?)",
-            (inc_id, gen),
-        )
-        n_passed = int(passed["n"] if passed else 0)
-
         need = bool(inc.get("need_human"))
         already = inc.get("status")
 
-        # closed 不再被 verification 改成 recovered
+        # closed 不会被后续观测改成 recovered
         if already == "closed":
             return {
                 "ok": True,
@@ -941,10 +622,6 @@ class IncidentService:
         blocked: list[str] = []
         if n_firing > 0:
             blocked.append(f"firing:{n_firing}")
-        if n_unknown > 0:
-            blocked.append(f"unknown_or_dispatched:{n_unknown}")
-        if n_pending > 0:
-            blocked.append(f"verification_pending:{n_pending}")
         if need:
             blocked.append("need_human")
 
@@ -956,7 +633,6 @@ class IncidentService:
         basis = resolution_basis or inc.get("resolution_basis") or ""
 
         if already == "open" and not blocked and n_firing == 0:
-            # A status='passed' row alone cannot bypass the recovery evidence gate.
             ev = self._incident_recovery_evidence(inc_id, gen)
             if ev.get("verdict") == "green":
                 self._force_recovered(inc_id, evidence=ev, generation=gen)
@@ -965,45 +641,16 @@ class IncidentService:
             outcome = "unknown"
             stage = "watching" if stage in ("pending", "verifying", "executing") else stage
         elif already == "open":
-            outcome = "unrecovered" if n_firing else ("unknown" if n_unknown or n_pending else "unrecovered")
+            outcome = "unrecovered" if n_firing else "unknown"
             if need:
                 stage = "need_human"
+            else:
+                stage = "watching"
         elif already == "resolved":
             # 已 resolved 但出现新阻塞/复发 → reopen handled by caller bumping generation
             outcome = inc.get("outcome") or "recovered"
         else:
             outcome = inc.get("outcome") or "unknown"
-
-        # 展示阶段由当前义务/操作事实推导，不能在动作已执行后仍显示“待调查”。
-        if status == "open":
-            from .actions import action_incident_block
-            current_states = {
-                action["state"] for action in self.db.query(
-                    "SELECT * FROM actions WHERE incident_id=? AND state IN"
-                    " ('proposed','approved','dispatched','success','unknown')", (inc_id,),
-                ) if not action_incident_block(self.db, action)
-            }
-            if need:
-                obligations = [r for r in (inc.get("need_human_reason") or "").splitlines() if r]
-                stage = "awaiting_approval" if (
-                    "proposed" in current_states and obligations
-                    and all(r.startswith("awaiting_approval:") for r in obligations)
-                ) else "need_human"
-            elif n_pending:
-                stage = "verifying"
-            elif "dispatched" in current_states or "approved" in current_states:
-                stage = "executing"
-            elif "proposed" in current_states:
-                stage = "awaiting_approval"
-            elif "success" in current_states or stage in ("executing", "verifying", "awaiting_approval"):
-                stage = "watching"
-
-        # 迟到的旧 generation passed：只记历史，不改 outcome
-        stale_passed = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM verifications WHERE incident_id=? AND status='passed'"
-            " AND generation IS NOT NULL AND generation<>?",
-            (inc_id, gen),
-        )
 
         with self.db.tx() as conn:
             conn.execute(
@@ -1020,16 +667,11 @@ class IncidentService:
             "outcome": outcome,
             "generation": gen,
             "blocked": blocked,
-            "n_passed_current_gen": n_passed,
-            "stale_passed": int(stale_passed["n"] if stale_passed else 0),
             "resolved_at": resolved_at,
             "resolution_basis": basis,
         }
 
-    # ---- 兼容旧调用 ----
-
-    def reevaluate_after_action(self, inc_id: str) -> None:
-        self.reconcile(inc_id, resolution_basis="after_action")
+    # ---- 列表与详情 ----
 
     def list_incidents(self, status: str = "", limit: int = 50) -> list[dict[str, Any]]:
         if status:
@@ -1082,46 +724,7 @@ class IncidentService:
                 (inc_id,),
             )
         ]
-        data["actions"] = [
-            dict(r)
-            for r in self.db.query(
-                "SELECT * FROM actions WHERE incident_id=? ORDER BY created_at ASC",
-                (inc_id,),
-            )
-        ]
-        for a in data["actions"]:
-            a["verifications"] = [
-                dict(r)
-                for r in self.db.query(
-                    "SELECT * FROM verifications WHERE action_id=? ORDER BY started_at ASC",
-                    (a["id"],),
-                )
-            ]
-        data["investigations"] = [
-            dict(r)
-            for r in self.db.query(
-                "SELECT * FROM investigations WHERE incident_id=? ORDER BY created_at ASC",
-                (inc_id,),
-            )
-        ]
-        data["verifications"] = [
-            dict(r)
-            for r in self.db.query(
-                "SELECT * FROM verifications WHERE incident_id=? ORDER BY started_at ASC",
-                (inc_id,),
-            )
-        ]
         return data
-
-    def list_closed_loops(self, limit: int = 50) -> list[dict[str, Any]]:
-        out = []
-        for r in self.db.query(
-            "SELECT * FROM incidents ORDER BY updated_at DESC LIMIT ?", (limit,)
-        ):
-            full = self.get_incident(r["id"])
-            if full:
-                out.append(full)
-        return out
 
     def summary_text(self, inc_id: str, *, for_qq: bool = False) -> str:
         from .fmt import ZH_STATUS

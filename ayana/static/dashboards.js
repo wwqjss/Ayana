@@ -69,9 +69,7 @@ async function editDashboardPanel(assetId, original, metrics) {
     const node = el("input", {type:"checkbox"}); node.checked=(panel.metric_keys || []).includes(key);
     metricFields.appendChild(el("label", {}, [node, el("span", {text:label})])); return [key,node];
   });
-  const checkSelect=el("select", {}, [el("option", {value:"", text:"请选择当前主机的检查"})]);
   const metricRow=field("metrics", "显示指标（最多六项）", metricFields);
-  const checkRow=field("check_id", "业务检查", checkSelect);
   const queryRow=field("query", 'PromQL 查询（例如 up{asset="$asset"}）', el("textarea", {rows:3, text:panel.query || ""}));
   const status=el("p", {class:"small", role:"status"}), preview=el("div");
   const enabled=el("input", {type:"checkbox"}); enabled.checked=panel.enabled;
@@ -79,18 +77,18 @@ async function editDashboardPanel(assetId, original, metrics) {
     field("title", "名称", input("title")),
     field("scope", "显示范围", select("scope", [["asset:"+assetId,"当前主机"],["global","全部主机"]])),
     field("kind", "展示方式", select("kind", [["trend","趋势图"],["stat","当前数值"],["status","状态"],["table","数据表"]])),
-    field("source", "数据来源", select("source", [["metric","主机指标"],["check","业务检查"],["promql","Prometheus 查询"]])),
-    metricRow, checkRow, queryRow, field("unit", "单位（留空使用来源单位）", input("unit")),
+    field("source", "数据来源", select("source", [["metric","主机指标"],["promql","Prometheus 查询"]])),
+    metricRow, queryRow, field("unit", "单位（留空使用来源单位）", input("unit")),
     field("warn", "警告阈值（达到或超过）", input("warn","number",panel.thresholds.warn ?? "")),
     field("bad", "严重阈值（达到或超过）", input("bad","number",panel.thresholds.bad ?? "")),
     field("order", "显示顺序（小值在前）", input("order","number")),
     field("width", "宽度", select("width", [[1,"一列"],[2,"两列"],[3,"三列"]])), field("enabled", "显示此面板", enabled),
   ]);
-  const sourceChanged=() => { metricRow.hidden=fields.source.value!=="metric"; checkRow.hidden=fields.source.value!=="check"; queryRow.hidden=fields.source.value!=="promql"; };
+  const sourceChanged=() => { metricRow.hidden=fields.source.value!=="metric"; queryRow.hidden=fields.source.value!=="promql"; };
   fields.source.addEventListener("change", sourceChanged); sourceChanged();
   const data=() => ({...(original ? {id:original.id, revision:original.revision} : {}), title:fields.title.value, scope:fields.scope.value,
     kind:fields.kind.value, source:fields.source.value, metric_keys:toggles.filter(([,n])=>n.checked).map(([key])=>key),
-    check_id:fields.check_id.value, query:fields.query.value, unit:fields.unit.value,
+    query:fields.query.value, unit:fields.unit.value,
     thresholds:Object.fromEntries(["warn","bad"].filter(key=>fields[key].value!=="").map(key=>[key,Number(fields[key].value)])),
     order:Number(fields.order.value), width:Number(fields.width.value), enabled:fields.enabled.checked});
   let busy=false;
@@ -108,7 +106,4 @@ async function editDashboardPanel(assetId, original, metrics) {
     el("button", {class:"btn ghost", text:"返回", onclick:() => openDashboardManager(assetId)}),
     el("button", {class:"btn", text:"预览", onclick:() => submit(false)}),
     el("button", {class:"btn primary", text:"保存", onclick:() => submit(true)})])]);
-  const checks=await api("/api/monitor/business/"+encodeURIComponent(assetId)).catch(()=>({}));
-  (checks.items || []).filter(item=>item.source==="ayana").forEach(item=>checkSelect.appendChild(el("option", {value:item.id, text:item.name})));
-  checkSelect.value=panel.check_id || "";
 }

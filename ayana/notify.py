@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from typing import Any, Awaitable, Callable
 
 from .db import Database, new_id, now
@@ -28,13 +27,6 @@ LIFECYCLE_TYPES = (
     "incident_refired",
     "incident_resolved",
     "verified_recovered",
-    "proposal_waiting",
-    "agent_waiting",
-    "agent_auto_exec",
-    "agent_escalated",
-    "autonomy_notice",
-    "lite_duty_finished",
-    "irreversible_write_notice",
 )
 
 
@@ -164,94 +156,6 @@ class Notifier:
                                "updated_at": ch.get("updated_at", 0)})
         return routes
 
-    def _event_is_actionable(self, event: Any, payload: dict) -> bool:
-        """授权/等待/升级消息只描述当前义务，不能在恢复后补发过期请求。"""
-        if event and event["type"] == "lite_duty_finished":
-            incident = self.db.query_one("SELECT generation FROM incidents WHERE id=?", (event["incident_id"],))
-            return bool(incident and int(payload.get("generation") or 0) == int(incident["generation"] or 1))
-        # 旧版 Agent 使用独立直接发送键，不能将其历史事件猜成新的通知义务。
-        if event and event["type"] in ("proposal_waiting", "agent_waiting", "agent_escalated", "agent_auto_exec", "autonomy_notice"):
-            if not isinstance(payload.get("body"), str) or not payload["body"]:
-                return False
-        if event and event["type"] == "autonomy_notice":
-            return self._autonomy_notice_actionable(event, payload)
-        if not event or event["type"] not in ("proposal_waiting", "agent_waiting", "agent_escalated"):
-            return True
-        inc = self.db.query_one("SELECT * FROM incidents WHERE id=?", (event["incident_id"],))
-        if not inc or inc["status"] != "open":
-            return False
-        if int(payload.get("generation") or inc["generation"] or 1) != int(inc["generation"] or 1):
-            return False
-        generation_event = self.db.query_one(
-            "SELECT id FROM events WHERE incident_id=? AND type IN"
-            " ('incident_opened','incident_reopened','generation_bumped') ORDER BY id DESC LIMIT 1",
-            (event["incident_id"],),
-        )
-        if generation_event and event["id"] < generation_event["id"]:
-            return False
-        if event["type"] == "proposal_waiting":
-            from .actions import action_incident_block
-            action = self.db.query_one("SELECT * FROM actions WHERE id=?", (payload.get("action_id") or "",))
-            if not action or action["state"] != "proposed" or action_incident_block(self.db, action):
-                return False
-            deadline = float(action["approval_deadline"] or 0)
-            return not deadline or now() <= deadline
-        if event["type"] == "agent_waiting":
-            from .actions import action_incident_block
-            latest = self.db.query_one("SELECT id FROM events WHERE incident_id=? AND type='agent_waiting'"
-                                       " ORDER BY id DESC LIMIT 1", (event["incident_id"],))
-            if not (latest and latest["id"] == event["id"] and inc["stage"] == "watching" and not inc["need_human"]):
-                return False
-            return not any(not action_incident_block(self.db, action) for action in self.db.query(
-                "SELECT * FROM actions WHERE incident_id=? AND state IN"
-                " ('proposed','approved','dispatched','success','unknown')", (event["incident_id"],),
-            ))
-        reason = payload.get("reason") or ""
-        return bool(inc["need_human"] and reason and any(
-            obligation == reason or obligation.startswith(reason + " | llm:")
-            for obligation in (inc["need_human_reason"] or "").splitlines()
-        ))
-
-    def _autonomy_notice_actionable(self, event: Any, payload: dict) -> bool:
-        """Recheck durable AI notices at enqueue, compensation and delivery.
-
-        The notice is an obligation of this active generation and condition,
-        rather than a historical message that should be replayed after recovery.
-        Parts of one adjudication bundle stay independent delivery obligations.
-        """
-        inc = self.db.query_one("SELECT status,generation FROM incidents WHERE id=?", (event["incident_id"],))
-        generation = payload.get("generation")
-        if not inc or inc["status"] != "open" or type(generation) is not int or generation != int(inc["generation"] or 1):
-            return False
-        kind = payload.get("notice_kind")
-        if not isinstance(kind, str) or kind not in {"manual", "budget", "provider"}:
-            return False
-        boundary = self.db.query_one("SELECT id FROM events WHERE incident_id=? AND type IN"
-                                     " ('incident_opened','incident_reopened','generation_bumped') ORDER BY id DESC LIMIT 1",
-                                     (event["incident_id"],))
-        if boundary and event["id"] < boundary["id"]:
-            return False
-        try:
-            state = self.db.query_one("SELECT phase FROM autonomy_state WHERE incident_id=? AND generation=?", (event["incident_id"], generation))
-            phase = state["phase"] if state else ""
-            if kind == "manual":
-                goal = self.db.query_one("SELECT id FROM council_goals WHERE incident_id=? AND generation=? AND manual_required=1 LIMIT 1", (event["incident_id"], generation))
-                active = bool(goal or phase == "manual")
-            else:
-                active = phase == {"budget": "budget_blocked", "provider": "provider_unavailable"}[kind]
-        except sqlite3.OperationalError:
-            return False  # Optional AI storage is not initialized.
-        if not active:
-            return False
-        for later in self.db.query("SELECT payload_json FROM events WHERE incident_id=? AND type='autonomy_notice' AND id>? ORDER BY id", (event["incident_id"], event["id"])):
-            try:
-                other = json.loads(later["payload_json"] or "{}")
-            except (TypeError, ValueError):
-                continue
-            if isinstance(other, dict) and other.get("generation") == generation and other.get("notice_kind") == kind and other.get("part", 1) == 1:
-                return False  # Replaced by a newer bundle of the same condition.
-        return True
-
     def _event_plan(self, event_id: int | str, *, establish: bool = False) -> list[dict[str, str]]:
         """Persist the original recipients so later configuration changes do not replay history."""
         with self.db.tx() as conn:
@@ -262,8 +166,6 @@ class Notifier:
                 payload = {}
             if not isinstance(payload, dict):
                 payload = {}
-            if not self._event_is_actionable(event, payload):
-                return []
             # 通知意图同事件持久化：实时发送和补偿都遵守同一静默窗口。
             if payload.get("_notification_suppressed"):
                 return []
@@ -354,42 +256,6 @@ class Notifier:
         except Exception:
             log.exception("enqueue_for_event failed for event %s", event_id)
             return False
-
-    def on_event(self, event: dict) -> None:
-        """兼容旧式直接推送调用（ops_loop / exec_facts 等）。
-
-        旧调用方传 ``{"type","incident_id","title","payload_json"}`` 字典而非事件 id。
-        ``need_human`` 映射为 ``agent_escalated``（LIFECYCLE_TYPES 白名单内），
-        确保 outbox 补偿也能派发。事件已由调用方落库时优先复用，避免重复时间线。
-        """
-        typ = str(event.get("type") or "")
-        incident_id = str(event.get("incident_id") or "")
-        try:
-            payload = json.loads(event.get("payload_json") or "{}")
-        except (TypeError, ValueError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        body = str(payload.get("body") or event.get("title") or "")
-        if not body:
-            return
-        notify_typ = "agent_escalated" if typ == "need_human" else typ
-        if "body" not in payload:
-            payload["body"] = body
-        if "generation" not in payload and incident_id:
-            inc = self.db.query_one(
-                "SELECT generation FROM incidents WHERE id=?", (incident_id,)
-            )
-            if inc:
-                payload["generation"] = int(inc["generation"] or 1)
-        event_id = self.db.event(
-            notify_typ,
-            str(event.get("title") or ""),
-            incident_id=incident_id,
-            payload=payload,
-        )
-        if event_id:
-            self.enqueue_for_event(event_id, body=body, typ=notify_typ)
 
     def _fallback_body(self, r: dict) -> str:
         """事件没带 body 时的人类可读兜底（禁止再吐 event_type + 内部 ID）。"""
@@ -517,14 +383,10 @@ class Notifier:
                     payload = {}
                 if not isinstance(payload, dict):
                     payload = {}
-                if payload.get("_notification_suppressed") or not self._event_is_actionable(event, payload):
+                if payload.get("_notification_suppressed"):
                     self.db.execute("UPDATE notification_outbox SET state='cancelled',last_error='obsolete_request'"
                                     " WHERE id=? AND state='pending'", (rid,))
                     continue
-                if event and event["type"] == "agent_waiting" and payload.get("body"):
-                    d["body"] = payload["body"]
-                    self.db.execute("UPDATE notification_outbox SET body=? WHERE id=? AND state='pending'",
-                                    (d["body"], rid))
             target = d.get("target") or self.default_target
             channel_id = str(d.get("channel_id") or "")
             # 渠道自身有 target/url 时可为空 target；仅遗留 QQ 需要补默认

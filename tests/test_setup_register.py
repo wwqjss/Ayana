@@ -129,8 +129,6 @@ class SetupRegisterApiTests(unittest.IsolatedAsyncioTestCase):
             Policy(self.db),
             None,
             None,
-            None,
-            None,
             static_dir=static,
             version="test",
         )

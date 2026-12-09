@@ -979,5 +979,26 @@ class TestFullHistory(ExtTxBase):
         self.assertEqual(ann.get("message"), "m2")
 
 
+class TestReportingFreshness(ExtTxBase):
+    def test_freshness_is_separate_from_historical_success_and_collector_failure(self):
+        tx = self.make_tx(watch_mode="heartbeat", expect_interval_sec=600, grace_sec=60)
+        stamp = now()
+        self.svc.report(
+            {"event_key": tx["event_key"], "run_id": "run1", "status": "success"},
+            received_at=stamp,
+        )
+        row = self.svc.get_transaction(tx["id"])
+        self.assertEqual(row["last_status"], "success")
+        self.assertEqual(self.svc.reporting_state(row, at=stamp + 700)["state"], "warn")
+        self.svc.report(
+            {"event_key": tx["event_key"], "run_id": "collector1", "status": "failure",
+             "report_kind": "collector"},
+            received_at=stamp + 800,
+        )
+        row = self.svc.get_transaction(tx["id"])
+        self.assertEqual(row["last_status"], "success")
+        self.assertIn("采集异常", row["reporting"]["label"])
+
+
 if __name__ == "__main__":
     unittest.main()

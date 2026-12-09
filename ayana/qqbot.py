@@ -1,9 +1,8 @@
 """QQ 命令分发：与 Web 共用业务服务层。
 
 统一消息入口：
-- `@Ayana /cmd` → 斜杠命令
-- 旧 `-c` 与逐动作审批命令仅返回退役提示
-- `@Ayana <自然语言>` → Agent 监控查询
+- `@Ayana /cmd` → 斜杠命令（独立查询脚本，直接查库/服务，不经过任何模型）
+- 旧 `-c` 与自然语言入口仅返回使用提示
 """
 
 from __future__ import annotations
@@ -12,12 +11,8 @@ import logging
 from contextlib import nullcontext as _public_command
 from typing import Any
 
-from .exec_facts import ActionError
-from .alertmanager import AlertIngest
-from .agent_query import AgentQueryService
 from .db import Database
 from .incidents import IncidentService
-from .investigation import InvestigationService
 from .msgentry import ERR_TARGET_UNAVAILABLE, error_reply, parse_entry
 from .notify import Notifier
 from .onewbot import OneBotServer, extract_text
@@ -30,14 +25,12 @@ HELP = """Ayana 命令
 @Ayana /health 自身状态
 @Ayana /help 本帮助
 @Ayana /status 总览
-@Ayana 查询 <host> 状态 自然语言查询
+@Ayana /asset [id] 资产
 @Ayana /incident [id] 事件
-@Ayana /investigate <asset> [object] 发起只读调查
-主机操作请使用 Web 中的 MiMoCode 会话。
 """
 
 # 词表唯一来源：fmt.py（P2-3）
-from .fmt import ZH_STAGE, ZH_STATE, ZH_STATUS
+from .fmt import ZH_STAGE, ZH_STATUS
 
 
 def _zstatus(s: str) -> str:
@@ -48,18 +41,12 @@ def _zstage(s: str) -> str:
     return ZH_STAGE.get(s, s)
 
 
-def _zstate(s: str) -> str:
-    return ZH_STATE.get(s, s)
-
-
 class QQBot:
     def __init__(
         self,
         db: Database,
         ob: OneBotServer,
         incidents: IncidentService,
-        investigation: InvestigationService,
-        actions: Any,
         policy: AccessControl,
         notifier: Notifier,
         *,
@@ -71,8 +58,6 @@ class QQBot:
         self.db = db
         self.ob = ob
         self.incidents = incidents
-        self.investigation = investigation
-        self.actions = actions
         self.policy = policy
         self.notifier = notifier
         self.admin_qq = admin_qq
@@ -82,7 +67,6 @@ class QQBot:
         ) if isinstance(admin_wecom_users, (list, tuple)) else frozenset()
         self.version = version
         self.mlog = None  # MessageLog | None
-        self.agent_query: AgentQueryService | None = None
         self.controlled = None  # 受控 -c 入口已退役
         self.ob.set_message_handler(self.on_event)
 
@@ -222,8 +206,8 @@ class QQBot:
         self, entry, *, user_id: str, group_id: str, log_id: str = "",
         actor_type: str = "qq_user", channel: str = "qq", channel_id: str = "",
     ) -> str:
-        """受控 -c 命令入口已退役（PERM-15）。"""
-        return "受控 -c 命令入口已退役，请通过 MiMoCode 会话操作。"
+        """受控 -c 命令入口已退役。"""
+        return "受控 -c 命令入口已退役。查询请使用 @Ayana /help 中的命令。"
 
     def _is_channel_admin(self, actor_type: str, actor_id: str, channel_id: str = "") -> bool:
         if not actor_id:
@@ -241,31 +225,8 @@ class QQBot:
         self, entry, *, user_id: str, group_id: str, log_id: str = "",
         actor_type: str = "qq_user", channel_id: str = "",
     ) -> str:
-        """已配置的渠道管理员可查询监控数据。"""
-        if not self._is_channel_admin(actor_type, user_id, channel_id):
-            return ERR_TARGET_UNAVAILABLE
-        log.info("_handle_nl actor=%s/%s text=%r", actor_type, user_id, entry.nl_text[:60])
-        if not self.agent_query:
-            log.warning("agent_query not configured")
-            return "查询服务未就绪"
-        with authenticated_channel_operator(actor_type, user_id):
-            reply = await self.agent_query.handle(
-                entry.nl_text,
-                actor_type=actor_type,
-                actor_id=user_id,
-                policy=self.policy,
-            )
-        log.info("_handle_nl reply=%r", reply[:80])
-        # 消息记录：关联 Agent 处理结果
-        if log_id and self.mlog:
-            try:
-                self.mlog.update_state(
-                    log_id,
-                    detail={"kind": "nl_query", "query": entry.nl_text[:200], "has_reply": bool(reply)},
-                )
-            except Exception:
-                pass
-        return reply
+        """自然语言入口不做模型理解；引导到独立查询命令。"""
+        return "暂不支持自然语言查询。请使用 @Ayana /help 中的命令（/status、/asset、/incident）。"
 
     def _subject(self, user_id: str, group_id: str) -> tuple[str, str]:
         if group_id:
@@ -332,16 +293,8 @@ class QQBot:
                 return self._asset_text(args[0] if args else "", actor_type, actor_id)
             if cmd in ("/incident", "/incidents"):
                 return self._incident_text(args[0] if args else "", actor_type, actor_id)
-            if cmd == "/investigate":
-                return await self._investigate(args, actor_type, actor_id)
-            if cmd == "/actions":
-                return self._actions_text(actor_type, actor_id)
-            if cmd == "/approve":
-                return await self._approve(args, actor_type, actor_id, channel=channel, channel_id=channel_id)
-            if cmd == "/reject":
-                return await self._reject(args, actor_type, actor_id, channel=channel)
-            if cmd == "/cancel":
-                return self._cancel(args, actor_type, actor_id, channel=channel)
+            if cmd in ("/investigate", "/actions", "/approve", "/reject", "/cancel"):
+                return "该命令已退役。查询请使用 @Ayana /help 中的命令。"
         except Exception as e:
             log.exception("command failed")
             return f"错误: {e}"
@@ -413,43 +366,6 @@ class QQBot:
         if not inc or inc.get("asset_id") not in visible_ids:
             return ERR_TARGET_UNAVAILABLE
         return self.incidents.summary_text(inc_id, for_qq=True)
-
-    async def _investigate(self, args: list[str], actor_type: str, actor_id: str) -> str:
-        if not args:
-            return "用法: /investigate <asset> [object]"
-        asset_id = args[0]
-        object_id = args[1] if len(args) > 1 else ""
-        res = await self.investigation.run(
-            asset_id=asset_id,
-            object_id=object_id,
-            capability="asset.summary",
-            actor_type=actor_type,
-            actor_id=actor_id,
-        )
-        if not res.get("ok"):
-            return f"调查失败: {res.get('error')}"
-        ev = res.get("evidence") or []
-        lines = [f"调查 {res['id']} ({len(ev)} 条证据)"]
-        for e in ev[:4]:
-            if e.get("source") in ("ssh_probe", "nt_probe"):
-                lines.append(f"$ {' '.join(e.get('cmd') or [])}")
-                out = (e.get("output") or "")[:200]
-                lines.append(out)
-            else:
-                lines.append(str(e.get("summary") or e.get("source")))
-        return "\n".join(lines)[:1500]
-
-    def _actions_text(self, actor_type: str = "qq_user", actor_id: str = "") -> str:
-        return "结构化动作列表已退役；写入口为 host.exec + 统一审计。"
-
-    async def _approve(self, args: list[str], actor_type: str, actor_id: str, channel: str = "qq", channel_id: str = "") -> str:
-        return "逐动作审批已删除。"
-
-    async def _reject(self, args: list[str], actor_type: str, actor_id: str, channel: str = "qq") -> str:
-        return "逐动作审批已删除。"
-
-    def _cancel(self, args: list[str], actor_type: str, actor_id: str, channel: str = "qq") -> str:
-        return "结构化动作执行已退役。"
 
     async def notify_incident(self, incident_id: str, typ: str, body: str, target: str = "") -> None:
         target = target or (f"user:{self.admin_qq}" if self.admin_qq else "")

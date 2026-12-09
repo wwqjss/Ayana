@@ -5,7 +5,6 @@ import unittest
 from unittest.mock import patch
 
 from ayana.config import default_config_path
-from ayana.mimo_runtime_config import runtime_paths
 from scripts.fnbk_collector import collector_paths
 
 
@@ -28,22 +27,6 @@ class InstalledPathTests(unittest.TestCase):
             with patch("ayana.config.__file__", str(root / "app/ayana/config.py")), \
                  patch("ayana.config.Path.cwd", return_value=elsewhere):
                 self.assertEqual(default_config_path(), str(config))
-
-    def test_absolute_database_directory_is_the_runtime_home_without_an_override(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            data = Path(temporary) / "data"
-            paths = runtime_paths({"db_path": str(data / "ayana.db")})
-            self.assertEqual(paths["home"], str(data))
-            self.assertEqual(paths["state_dir"], str(data / "agent-runtime"))
-
-    def test_legacy_explicit_runtime_paths_are_preserved(self):
-        paths = runtime_paths({"agent_runtime_home": "/var/lib/ayana", "mimo_workdir": "/var/lib/ayana/project"})
-        self.assertEqual(paths["home"], "/var/lib/ayana")
-        self.assertEqual(paths["workdir"], "/var/lib/ayana/project")
-
-    def test_legacy_configuration_without_home_uses_its_existing_data_layout(self):
-        paths = runtime_paths({"base_dir": "/etc/ayana"})
-        self.assertEqual(paths["home"], str(Path("/var/lib/ayana")))
 
     def test_collector_config_and_state_follow_the_same_new_installation(self):
         with tempfile.TemporaryDirectory() as temporary:

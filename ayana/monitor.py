@@ -108,30 +108,46 @@ class HostMonitor:
     def _history_exprs(self, asset_id: str) -> dict[str, str]:
         sel = self._asset_sel(asset_id)
         return {
-            "cpu": f'100 - (avg(rate(node_cpu_seconds_total{{{sel},mode="idle"}}[2m])) * 100)',
-            "memory": f'100 * (1 - (node_memory_MemAvailable_bytes{{{sel}}} / node_memory_MemTotal_bytes{{{sel}}}))',
-            "swap_total": f'node_memory_SwapTotal_bytes{{{sel}}}',
+            "cpu": (
+                f'100 - (avg(rate(node_cpu_seconds_total{{{sel},mode="idle"}}[2m])) * 100)'
+                f' or (100 * vmware_host_cpu_usage{{{sel}}} / clamp_min(vmware_host_cpu_max{{{sel}}}, 1))'
+            ),
+            "memory": (
+                f'100 * (1 - (node_memory_MemAvailable_bytes{{{sel}}} / node_memory_MemTotal_bytes{{{sel}}}))'
+                f' or (100 * vmware_host_memory_usage{{{sel}}} / clamp_min(vmware_host_memory_max{{{sel}}}, 1))'
+            ),
+            "swap_total": f'node_memory_SwapTotal_bytes{{{sel}}} or (vmware_host_memory_max{{{sel}}} * 0)',
             "swap": (
                 f'100 * (1 - (node_memory_SwapFree_bytes{{{sel}}} /'
                 f' node_memory_SwapTotal_bytes{{{sel}}}))'
             ),
             "disk": (
-                f'100 * (1 - (node_filesystem_avail_bytes{{{sel},fstype!~"tmpfs|overlay|squashfs|ramfs"}} /'
-                f' clamp_min(node_filesystem_size_bytes{{{sel},fstype!~"tmpfs|overlay|squashfs|ramfs"}}, 1)))'
+                f'100 * (1 - (node_filesystem_avail_bytes{{{sel},fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*"}} /'
+                f' clamp_min(node_filesystem_size_bytes{{{sel},fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*"}}, 1)))'
+                f' or (100 * (1 - vmware_datastore_freespace_size{{{sel}}} /'
+                f' clamp_min(vmware_datastore_capacity_size{{{sel}}}, 1)))'
             ),
-            "disk_read": f'sum(rate(node_disk_read_bytes_total{{{sel}}}[2m]))',
-            "disk_write": f'sum(rate(node_disk_written_bytes_total{{{sel}}}[2m]))',
+            "disk_read": (
+                f'sum(rate(node_disk_read_bytes_total{{{sel}}}[2m]))'
+                f' or (vmware_host_disk_read_average{{{sel}}} * 1024)'
+            ),
+            "disk_write": (
+                f'sum(rate(node_disk_written_bytes_total{{{sel}}}[2m]))'
+                f' or (vmware_host_disk_write_average{{{sel}}} * 1024)'
+            ),
             "net_rx": (
                 f'sum(rate(node_network_receive_bytes_total{{{sel},'
                 f'device!~"lo|veth.*|br-.*|docker.*|virbr.*"}}[2m]))'
+                f' or (vmware_host_net_bytesRx_average{{{sel}}} * 1024)'
             ),
             "net_tx": (
                 f'sum(rate(node_network_transmit_bytes_total{{{sel},'
                 f'device!~"lo|veth.*|br-.*|docker.*|virbr.*"}}[2m]))'
+                f' or (vmware_host_net_bytesTx_average{{{sel}}} * 1024)'
             ),
-            "load1": f'node_load1{{{sel}}}',
-            "load5": f'node_load5{{{sel}}}',
-            "load15": f'node_load15{{{sel}}}',
+            "load1": f'node_load1{{{sel}}} or (vmware_host_cpu_usage{{{sel}}} * 0)',
+            "load5": f'node_load5{{{sel}}} or (vmware_host_cpu_usage{{{sel}}} * 0)',
+            "load15": f'node_load15{{{sel}}} or (vmware_host_cpu_usage{{{sel}}} * 0)',
         }
 
     def _instant_exprs(self, asset_id: str) -> dict[str, str]:
@@ -139,7 +155,7 @@ class HostMonitor:
 
     def _exporter_up_expr(self, asset_id: str) -> str:
         sel = self._asset_sel(asset_id)
-        return f'up{{{sel},job=~"node.*"}} or up{{{sel},job_type="node_exporter"}}'
+        return f'up{{{sel},job=~"node.*"}} or up{{{sel},job_type=~"node_exporter|vmware_exporter"}}'
 
     async def _query_instant(self, expr: str) -> list[dict]:
         data = await self.prom.query(expr)

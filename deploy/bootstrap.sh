@@ -13,10 +13,10 @@ fetch() {
   else printf 'Need curl or wget\n' >&2; return 1; fi
 }
 # A bootstrap check neither downloads nor creates a work directory.
-CHECK=0; SYSTEM=0; NO_START=0; PREFIX=""; EXPLICIT_PREFIX=0; CONF_DIR=""; INSTALL_ROOT=""; EXPLICIT_ROOT=0; EXPLICIT_MIMO=0; AGENT_MODE=""; EXPLICIT_AGENT_MODE=0
+CHECK=0; SYSTEM=0; NO_START=0; PREFIX=""; EXPLICIT_PREFIX=0; CONF_DIR=""; INSTALL_ROOT=""; EXPLICIT_ROOT=0
 for ((i=0; i<${#ARGS[@]}; i++)); do
   case "${ARGS[i]}" in
-    -h|--help) printf 'Usage: bootstrap.sh [--system|--user] [--root PATH] [--agent-mode mimo|lite] [installer options]\nInteractive installation asks for lightweight automatic duty or the complete MiMo interface before making changes.\nNew non-interactive installations require --agent-mode lite|mimo; existing installations preserve their mode.\n--root selects a managed directory containing app/config/data/backups.\n--system prepares Linux dependencies; --user/--no-start use existing dependencies.\nAYANA_VERSION=latest or a release tag; SHA256 verification is required.\nAYANA_MIMO_VERSION=0.1.16 by default; AYANA_MIMO_INSTALL_PATH overrides the default app/bin/mimo.\n'; exit 0 ;;
+    -h|--help) printf 'Usage: bootstrap.sh [--system|--user] [--root PATH] [installer options]\n--root selects a managed directory containing app/config/data/backups.\n--system prepares Linux dependencies; --user/--no-start use existing dependencies.\nAYANA_VERSION=latest or a release tag; SHA256 verification is required.\n'; exit 0 ;;
     --check) CHECK=1 ;;
     --system) SYSTEM=1 ;;
     --no-start) NO_START=1 ;;
@@ -26,9 +26,6 @@ for ((i=0; i<${#ARGS[@]}; i++)); do
     --prefix=*) PREFIX="${ARGS[i]#*=}"; EXPLICIT_PREFIX=1 ;;
     --conf-dir|--conf) CONF_DIR="${ARGS[i+1]:?missing config directory}" ;;
     --conf-dir=*|--conf=*) CONF_DIR="${ARGS[i]#*=}" ;;
-    --mimo-bin|--mimo-bin=*) EXPLICIT_MIMO=1 ;;
-    --agent-mode) AGENT_MODE="${ARGS[i+1]:?missing agent mode}"; EXPLICIT_AGENT_MODE=1 ;;
-    --agent-mode=*) AGENT_MODE="${ARGS[i]#*=}"; EXPLICIT_AGENT_MODE=1 ;;
   esac
 done
 [[ "$EXPLICIT_ROOT" == 0 || -n "$INSTALL_ROOT" ]] || fail 'Installation root must not be empty.'
@@ -51,11 +48,6 @@ if [[ -z "$PREFIX" ]]; then
     PREFIX="$INSTALL_ROOT/app"
   fi
 fi
-case "$AGENT_MODE" in
-  '') [[ "$EXPLICIT_AGENT_MODE" == 0 ]] || fail 'Agent mode must be mimo or lite.' ;;
-  mimo|lite) ;;
-  *) fail 'Agent mode must be mimo or lite.' ;;
-esac
 if [[ "$CHECK" == 1 ]]; then
   if [[ ! -f "$PREFIX/deploy/installation.py" && "$EXPLICIT_ROOT" == 0 && "$EXPLICIT_PREFIX" == 0 && -f "$INSTALL_ROOT/deploy/installation.py" ]]; then
     PREFIX="$INSTALL_ROOT"
@@ -72,72 +64,6 @@ else
   [[ "$VERSION" =~ ^v?[0-9][0-9A-Za-z.-]*$ ]] || fail 'Invalid version'
   PART="download/$VERSION"; ASSET="ayana-${VERSION#v}-install.tar.gz"
 fi
-choose_agent_mode() {
-  [[ "$EXPLICIT_AGENT_MODE" == 0 ]] || return 0
-  local previous="" candidate menu_fd="" choice default="lite" installed=0
-  if [[ -f "$CONF_DIR/config.json" ]]; then
-    installed=1
-    # Menu selection must precede package installation and sudo. A working
-    # Python may read existing JSON, but it is not installed just to ask.
-    for candidate in "${PYTHON_BIN:-python3}" python3 python3.13 python3.12 python3.11; do
-      if command -v "$candidate" >/dev/null 2>&1; then
-        previous="$("$candidate" - "$CONF_DIR/config.json" 2>/dev/null <<'PY'
-import json, sys
-from pathlib import Path
-value = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8')).get('agent_mode', 'mimo')
-if value not in ('lite', 'mimo'):
-    raise SystemExit(1)
-print(value)
-PY
-)" || previous=""
-        [[ -z "$previous" ]] || break
-      fi
-    done
-    default="$previous"
-  elif [[ -f "$PREFIX/deploy/installation.py" || ( -d "$INSTALL_ROOT" && ! -x "$INSTALL_ROOT" ) ]]; then
-    # An inaccessible or partially removed installation cannot safely receive
-    # a guessed replacement mode on Enter.
-    installed=1
-    default=""
-  fi
-  if [[ -t 0 ]]; then
-    menu_fd=0
-  elif { exec {menu_fd}<>/dev/tty; } 2>/dev/null; then
-    :
-  else
-    if [[ "$installed" == 1 && -n "$previous" ]]; then
-      AGENT_MODE="$previous"
-      return 0
-    fi
-    fail '非交互安装请明确指定 --agent-mode lite 或 --agent-mode mimo；尚未下载或更改系统。'
-  fi
-  printf '\n请选择 Ayana 安装方式：\n  1) 轻量安装：后台自动值班、调查和修复；无聊天或交互终端；无需 MiMoCode/tmux，占用较低。\n  2) 完整安装：自动值班及 MiMo 聊天、终端、人工接管；额外安装 MiMoCode/tmux，占用较高。\n两种模式都调用远程模型 API，实际资源占用取决于任务数量。\n' >&2
-  case "$default" in
-    lite) printf '请输入 1 或 2 [回车：%s轻量安装]：' "$([[ "$installed" == 1 ]] && printf '沿用当前' || printf '默认')" >&2 ;;
-    mimo) printf '请输入 1 或 2 [回车：沿用当前完整安装]：' >&2 ;;
-    *) printf '无法读取现有安装模式，请明确输入 1 或 2：' >&2 ;;
-  esac
-  while true; do
-    if ! IFS= read -r choice <&"$menu_fd"; then
-      [[ "$menu_fd" == 0 ]] || exec {menu_fd}>&-
-      fail '未读取到安装选择，安装已停止；自动化运行可指定 --agent-mode lite 或 --agent-mode mimo。'
-    fi
-    case "$choice" in
-      1|lite) AGENT_MODE=lite ;;
-      2|mimo) AGENT_MODE=mimo ;;
-      '') AGENT_MODE="$default" ;;
-      *) AGENT_MODE="" ;;
-    esac
-    if [[ -n "$AGENT_MODE" ]]; then break; fi
-    printf '请输入 1（轻量）或 2（完整）：' >&2
-  done
-  [[ "$menu_fd" == 0 ]] || exec {menu_fd}>&-
-  # Pass a concrete choice through sudo so elevation never asks twice. The
-  # installer still observes the old mode before permitting an actual switch.
-  ARGS+=(--agent-mode "$AGENT_MODE")
-  EXPLICIT_AGENT_MODE=1
-}
-choose_agent_mode
 AUTO=0
 if [[ "$SYSTEM" == 1 && "$NO_START" == 0 ]]; then
   [[ "$(uname -s)" == Linux ]] || fail 'Automatic system installation requires Linux; use --user or --no-start with prepared dependencies.'
@@ -147,7 +73,7 @@ if [[ "$SYSTEM" == 1 && "$NO_START" == 0 ]]; then
     # Preserve only installer choices and SSH access context across sudo. Do not
     # forward the caller's entire environment (PATH, shell hooks or credentials).
     ELEVATED_ENV=(AYANA_BOOTSTRAP_ELEVATED=1)
-    for name in AYANA_VERSION AYANA_REPO AYANA_SHA256 AYANA_MIMO_VERSION AYANA_MIMO_INSTALL_PATH PYTHON_BIN SSH_CONNECTION SSH_CLIENT SSH_TTY; do
+    for name in AYANA_VERSION AYANA_REPO AYANA_SHA256 PYTHON_BIN SSH_CONNECTION SSH_CLIENT SSH_TTY; do
       if [[ -v "$name" ]]; then ELEVATED_ENV+=("$name=${!name}"); fi
     done
     printf 'Requesting root access for system installation.\n'
@@ -173,7 +99,7 @@ package_install() {
   elif command -v yum >/dev/null 2>&1; then
     yum install -y "$@" || fail 'System dependency installation failed; installation stopped.'
   else
-    fail 'No supported package manager (apt-get/dnf/yum); prepare Python >=3.11, venv, curl, CA certificates and OpenSSH (plus tmux for MiMo), then retry.'
+    fail 'No supported package manager (apt-get/dnf/yum); prepare Python >=3.11, venv, curl, CA certificates and tar, then retry.'
   fi
 }
 prepare_dependencies() {
@@ -189,10 +115,6 @@ prepare_dependencies() {
   fi
   command -v curl >/dev/null 2>&1 || packages+=(curl)
   if [[ "$phase" == all ]]; then
-    if [[ "$AGENT_MODE" == mimo ]]; then command -v tmux >/dev/null 2>&1 || packages+=(tmux); fi
-    if ! command -v ssh >/dev/null 2>&1 || ! command -v ssh-keyscan >/dev/null 2>&1; then
-      if [[ "$apt" == 1 ]]; then packages+=(openssh-client); else packages+=(openssh-clients); fi
-    fi
     command -v tar >/dev/null 2>&1 || packages+=(tar)
   fi
   if ! command -v sha256sum >/dev/null 2>&1 || ! command -v install >/dev/null 2>&1 || ! command -v realpath >/dev/null 2>&1 || ! command -v ln >/dev/null 2>&1; then packages+=(coreutils); fi
@@ -208,8 +130,7 @@ prepare_dependencies() {
   local binary
   local required=(curl sha256sum install realpath ln)
   if [[ "$phase" == all ]]; then
-    required+=(ssh ssh-keyscan tar)
-    if [[ "$AGENT_MODE" == mimo ]]; then required+=(tmux); fi
+    required+=(tar)
   fi
   for binary in "${required[@]}"; do
     command -v "$binary" >/dev/null 2>&1 || fail "Missing dependency after package installation: $binary"
@@ -223,26 +144,8 @@ if [[ "$AUTO" == 1 ]]; then
 else
   select_python || fail 'Prepare Python >=3.11 before --user/--no-start installation.'
 fi
-# Read the installed mode only after a suitable Python is available. Keep the
-# original arguments intact so the installer can distinguish an explicit switch.
-MODE_INFO="$("$PYTHON_BIN" - "$CONF_DIR/config.json" "$AGENT_MODE" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1]).expanduser()
-config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-previous = config.get('agent_mode', 'mimo')
-if previous not in ('mimo', 'lite'):
-    raise SystemExit('agent_mode must be mimo or lite')
-print((sys.argv[2] or previous) + ':' + previous)
-PY
-)" || fail 'Could not read the installed Agent mode; installation stopped.'
-AGENT_MODE="${MODE_INFO%%:*}"
-PREVIOUS_AGENT_MODE="${MODE_INFO##*:}"
-printf 'Agent mode: %s.\n' "$AGENT_MODE"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ayana-install.XXXXXXXX")"
-STAGED_MIMO=""
 cleanup() {
-  if [[ -n "$STAGED_MIMO" ]]; then rm -f -- "$STAGED_MIMO"; fi
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
@@ -274,95 +177,9 @@ with tarfile.open(root/'package.tar.gz', 'r:gz') as archive:
     options = {'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}
     archive.extractall(root/'source', members=members, **options)
 PY
-prepare_mimo() {
-  [[ "$AGENT_MODE" == mimo ]] || return 0
-  [[ "$EXPLICIT_MIMO" == 0 ]] || return 0
-  local configured candidate destination version destination_dir
-  configured="$("$PYTHON_BIN" - "$CONF_DIR/config.json" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1]).expanduser()
-if path.exists():
-    config = json.loads(path.read_text(encoding='utf-8'))
-    print(config.get('mimo_bin') or (config.get('auto_investigate') or {}).get('mimo_bin') or '')
-PY
-)" || fail 'Could not read existing Ayana config; no MiMo installation was attempted.'
-  # Existing configuration is authoritative. The installer reports invalid paths;
-  # silently replacing them could disturb the runtime that owns active sessions.
-  if [[ -n "$configured" ]]; then return 0; fi
-  candidate="$(command -v mimo || true)"
-  if [[ -n "$candidate" ]]; then
-    candidate="$(realpath "$candidate")"
-    case "$candidate" in /root/*|/home/*) ;; *) ARGS+=(--mimo-bin "$candidate"); return 0 ;; esac
-  fi
-  destination="${AYANA_MIMO_INSTALL_PATH:-}"
-  if [[ -z "$destination" ]]; then
-    destination="$(realpath -m -- "$PREFIX/bin/mimo")" || fail 'Could not resolve the program directory for MiMoCode.'
-  fi
-  [[ "$destination" == /* ]] || fail 'AYANA_MIMO_INSTALL_PATH must be an absolute system-readable path.'
-  # A home installation can shadow this public CLI in PATH, including after a
-  # successful earlier run. Reuse the executable itself without replacing it.
-  if [[ -e "$destination" || -L "$destination" ]]; then
-    if [[ -f "$destination" && -x "$destination" ]]; then
-      candidate="$(realpath "$destination")"
-      case "$candidate" in
-        /root/*|/home/*) fail 'Existing MiMo destination resolves to a protected home directory (ProtectHome=true).' ;;
-        *) ARGS+=(--mimo-bin "$candidate"); return 0 ;;
-      esac
-    fi
-    fail "MiMo destination already exists but is not executable; use --mimo-bin to select a valid CLI: $destination"
-  fi
-  # A prior Ayana install must never upgrade/install a CLI behind active tasks.
-  if [[ "$PREVIOUS_AGENT_MODE" != lite && ( -f "$CONF_DIR/config.json" || -f "${PREFIX:-/opt/ayana}/deploy/installation.py" ) ]]; then
-    fail 'Existing Ayana installation has no public MiMo CLI; set --mimo-bin to its existing system-readable CLI.'
-  fi
-  destination="$(realpath -m "$destination")"
-  case "$destination" in /root/*|/home/*) fail 'MiMo destination must be outside /root and /home (ProtectHome=true).' ;; esac
-  [[ ! -e "$destination" && ! -L "$destination" ]] || fail "MiMo destination already exists; use --mimo-bin to select it: $destination"
-  if [[ -f "$HOME/.mimocode/bin/mimo" ]]; then
-    candidate="$HOME/.mimocode/bin/mimo"
-  else
-    version="${AYANA_MIMO_VERSION:-0.1.16}"
-    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || fail 'Invalid AYANA_MIMO_VERSION'
-    printf 'Installing official MiMoCode %s for the system service.\n' "$version"
-    fetch https://mimo.xiaomi.com/install > "$WORK/mimo-install.sh"
-    mkdir -p "$WORK/mimo-home"
-    HOME="$WORK/mimo-home" bash "$WORK/mimo-install.sh" --no-modify-path --version "$version" || fail 'Official MiMoCode installation failed; installation stopped.'
-    candidate="$WORK/mimo-home/.mimocode/bin/mimo"
-  fi
-  # Copy the actual standalone executable, never a wrapper/symlink to a home.
-  candidate="$(realpath "$candidate")"
-  if ! "$PYTHON_BIN" - "$candidate" <<'PY'
-from pathlib import Path
-import sys
-path = Path(sys.argv[1]).resolve(strict=True)
-with path.open('rb') as stream:
-    magic = stream.read(4)
-if magic != b'\x7fELF' and magic[:2] != b'MZ':
-    raise SystemExit('MiMo is not a standalone binary; install its complete runtime in a system-readable location and pass --mimo-bin.')
-PY
-  then fail 'Could not prepare a standalone MiMoCode executable.'; fi
-  # /tmp and home directories may be mounted noexec. Validate only the copy on
-  # the final filesystem, then publish it atomically without replacing a file
-  # created by another installation after the earlier destination check.
-  destination_dir="${destination%/*}"
-  [[ -n "$destination_dir" ]] || destination_dir=/
-  mkdir -p -- "$destination_dir" || fail 'Could not create the public MiMoCode directory.'
-  STAGED_MIMO="$(mktemp "$destination_dir/.ayana-mimo.XXXXXXXX")" || fail 'Could not stage the public MiMoCode executable.'
-  install -m0755 "$candidate" "$STAGED_MIMO" || fail 'Could not copy the staged MiMoCode executable.'
-  "$STAGED_MIMO" --version || fail 'Staged MiMoCode --version failed; installation stopped.'
-  ln -T -- "$STAGED_MIMO" "$destination" || fail 'Could not publish MiMoCode without replacing an existing destination.'
-  rm -f -- "$STAGED_MIMO"
-  STAGED_MIMO=""
-  ARGS+=(--mimo-bin "$destination")
-}
 if [[ "$AUTO" == 1 ]]; then
   printf 'Preparing system runtime dependencies.\n'
   prepare_dependencies
-  prepare_mimo
-fi
-if [[ "$AGENT_MODE" == lite ]]; then
-  printf 'Lightweight mode: background automatic duty only; MiMoCode and terminal dependencies are not installed.\n'
 fi
 printf 'Installing Ayana from the verified release.\n'
 bash "$WORK/source/deploy/install.sh" "${ARGS[@]}"

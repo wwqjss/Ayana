@@ -32,7 +32,7 @@ from release_manifest import release_files
 
 MANAGED_DIRS = ('ayana', 'deploy', 'scripts', 'docs')
 MANAGED_FILES = ('README.md', 'LICENSE', 'CHANGELOG.md', 'pyproject.toml', 'config.example.json', 'RELEASE-MANIFEST.json')
-UNITS = ('ayana.service', 'ayana-agent-runtime.service')
+UNITS = ('ayana.service',)
 
 
 class InstallError(RuntimeError):
@@ -73,137 +73,9 @@ def effective_config(args) -> dict:
     return config
 
 
-def configured_agent_mode(cfg: dict) -> str:
-    value = cfg.get('agent_mode', 'mimo')
-    if value not in ('mimo', 'lite'):
-        raise InstallError('agent_mode must be mimo or lite')
-    return value
-
-
-def selected_agent_mode(args) -> str:
-    """An omitted option preserves the installed mode; old installs use MiMo."""
-    configured = configured_agent_mode(effective_config(args))
-    return getattr(args, 'agent_mode', None) or configured
-
-
-def choose_agent_mode(args):
-    """Direct package installs use the same concise choice as bootstrap."""
-    if args.agent_mode is not None or args.check or args.command not in ('install', 'init', 'update') or not sys.stdin.isatty():
-        return
-    configured = (args.conf_dir / 'config.json').is_file()
-    previous = configured_agent_mode(effective_config(args)) if configured else 'lite'
-    default = '1' if previous == 'lite' else '2'
-    print('请选择安装模式：')
-    print('  1. 轻量安装：后台自动值班、调查、修复和复查；没有聊天/终端，不安装 MiMoCode/tmux，占用较低。')
-    print('  2. 完整安装：自动值班 + MiMo 交互、终端和人工接管；额外安装 MiMoCode/tmux，占用较高。')
-    print('两种模式均使用远程模型接口；实际占用随任务和并发数量变化。')
-    while True:
-        try:
-            answer = input(f'请输入 1 或 2 [默认 {default}]：').strip() or default
-        except EOFError as exc:
-            raise InstallError('choose --agent-mode lite or --agent-mode mimo') from exc
-        if answer in ('1', '2'):
-            args.agent_mode = 'lite' if answer == '1' else 'mimo'
-            return
-        print('请输入 1 或 2。')
-
-
 def db_path(args) -> Path:
     value = Path(effective_config(args).get('db_path') or args.data / 'ayana.db')
     return value if value.is_absolute() else args.conf_dir / value
-
-
-def native_status(args, *, require_idle=True):
-    cfg = effective_config(args)
-    # Observe the installed runtime, even when a different target was requested.
-    # Selecting --agent-mode lite cannot bypass an old MiMo owner's state.
-    if configured_agent_mode(cfg) == 'lite':
-        return lite_status(args, require_idle=require_idle)
-    port = int(cfg.get('mimo_serve_port') or 6290)
-    password = str(cfg.get('mimo_serve_password') or cfg.get('webhook_token') or '')
-    home = Path(cfg.get('agent_runtime_home') or args.data)
-    directory = str(cfg.get('mimo_workdir') or home / 'agent-workspace')
-    auth = base64.b64encode(('mimocode:' + password).encode()).decode()
-    request = Request(f'http://127.0.0.1:{port}/session/status', headers={
-        'Authorization': 'Basic ' + auth, 'x-mimocode-directory': quote(directory, safe='')})
-    try:
-        with urlopen(request, timeout=3) as response:
-            value = json.load(response)
-        if not isinstance(value, dict) or not all(isinstance(item, dict) and isinstance(item.get('type'), str)
-                                               and (not require_idle or item['type'] == 'idle') for item in value.values()):
-            raise InstallError('native runtime is busy or its state is uncertain; finish/reconcile tasks first')
-        return True
-    except HTTPError as exc:
-        raise InstallError(f'native runtime returned HTTP {exc.code}; refuse unobserved update') from exc
-    except URLError as exc:
-        state = Path(cfg.get('agent_runtime_state_dir') or home / 'agent-runtime') / 'attestation.json'
-        refused = isinstance(exc.reason, ConnectionRefusedError) or getattr(exc.reason, 'errno', None) == errno.ECONNREFUSED
-        if state.exists() and not (refused and attested_owner_stopped(state)):
-            raise InstallError('previously verified native runtime cannot be observed; refuse update') from exc
-        if refused:
-            # An unconfigured first installation may not have opened the native port.
-            return False
-        raise InstallError('native runtime state cannot be observed; refuse update') from exc
-    except (ValueError, TimeoutError) as exc:
-        raise InstallError('native runtime returned an invalid or incomplete state') from exc
-
-
-def lite_offline(state: Path):
-    """A missing/dead heartbeat is offline only if no worker holds its lock."""
-    lock = state.parent / 'lite-runtime.lock'
-    if lock.is_symlink():
-        raise InstallError('lightweight runtime lock cannot be a symlink')
-    if lock.exists():
-        try:
-            import fcntl
-            with lock.open('r+') as stream:
-                try:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise InstallError('lightweight runtime is running without a verifiable heartbeat; refuse update') from exc
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-        except (ImportError, OSError) as exc:
-            raise InstallError('lightweight runtime lock cannot be verified; refuse update') from exc
-    return False
-
-
-def lite_status(args, *, require_idle=True):
-    cfg = effective_config(args)
-    home = Path(cfg.get('agent_runtime_home') or args.data)
-    state = Path(cfg.get('agent_runtime_state_dir') or home / 'agent-runtime') / 'lite-attestation.json'
-    if state.is_symlink():
-        raise InstallError('lightweight runtime state cannot be a symlink')
-    if not state.exists():
-        return lite_offline(state)
-    try:
-        if state.is_symlink() or state.stat().st_size > 16384:
-            raise ValueError('unsafe runtime status')
-        value = read_json(state)
-        if value.get('mode') != 'lite' or type(value.get('owner_pid')) is not int or value['owner_pid'] <= 0:
-            raise ValueError('invalid runtime identity')
-        if not isinstance(value.get('owner_start'), str) or not value['owner_start']:
-            raise ValueError('missing runtime identity')
-        if PROC is None or not PROC.is_dir():
-            raise ValueError('process state unavailable')
-        process = PROC / str(value['owner_pid'])
-        if not process.exists():
-            return lite_offline(state)
-        raw = (process / 'stat').read_text()
-        actual_start = raw[raw.rfind(')') + 2:].split()[19]
-        if actual_start != value['owner_start']:
-            # A PID reused by another process is not the recorded worker.
-            return lite_offline(state)
-        age = time.time() - float(value.get('updated_at') or 0)
-        if not 0 <= age <= 20:
-            raise ValueError('runtime heartbeat is stale')
-        status = value.get('status')
-        if status not in ('idle', 'busy', 'waiting_configuration'):
-            raise ValueError('unknown runtime state')
-        if require_idle and status == 'busy':
-            raise InstallError('lightweight runtime is busy; finish/reconcile tasks before update')
-        return True
-    except (OSError, ValueError, TypeError, IndexError) as exc:
-        raise InstallError('lightweight runtime state cannot be verified; refuse unobserved update') from exc
 
 
 def web_is_online(args):
@@ -219,29 +91,9 @@ def web_is_online(args):
 
 
 def ensure_quiescent(args):
-    path = db_path(args)
-    if path.exists():
-        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            probes = {
-                'agent_runtime_receipts': "status IN ('accepted','pending','queued','running','unknown')",
-                'agent_native_submissions': "state IN ('submitting','recovering','unknown')",
-                'investigation_jobs': "status IN ('queued','running')",
-                'session_write_ops': "status IN ('claimed','unknown')",
-                'agent_session_turns': f'expires_at>{time.time()}',
-            }
-            for table, condition in probes.items():
-                if table in tables and conn.execute(f'SELECT 1 FROM {table} WHERE {condition} LIMIT 1').fetchone():
-                    raise InstallError(f'pending work in {table}; finish/reconcile it before update')
-            if 'agent_runtime_bindings' in tables:
-                columns = {row[1] for row in conn.execute('PRAGMA table_info(agent_runtime_bindings)')}
-                if {'controller_connection_id', 'control_expires_at'}.issubset(columns) and conn.execute(
-                        "SELECT 1 FROM agent_runtime_bindings WHERE controller_connection_id<>'' AND control_expires_at>? LIMIT 1",
-                        (time.time(),)).fetchone():
-                    raise InstallError('active takeover lease; release control and wait for tasks to become idle before update')
-    ready = native_status(args)
-    if (args.no_start or not args.system) and (ready or web_is_online(args)):
-        raise InstallError('unmanaged/--no-start updates require offline Web and native processes; stop them manually first')
+    ready = web_is_online(args)
+    if (args.no_start or not args.system) and ready:
+        raise InstallError('unmanaged/--no-start updates require an offline Web process; stop it manually first')
     return ready
 
 
@@ -264,27 +116,6 @@ def environment_report(args) -> list[str]:
     missing = []
     if sys.version_info < (3, 11):
         missing.append('Python >= 3.11')
-    agent_mode = selected_agent_mode(args)
-    for binary in (('ssh', 'ssh-keyscan', 'tmux') if agent_mode == 'mimo' else ('ssh', 'ssh-keyscan')):
-        if shutil.which(binary) is None:
-            missing.append(binary)
-    cfg = effective_config(args)
-    if agent_mode == 'mimo':
-        configured = cfg.get('mimo_bin') or (cfg.get('auto_investigate') or {}).get('mimo_bin')
-        if args.mimo_bin and configured:
-            selected_path = Path(shutil.which(str(args.mimo_bin)) or args.mimo_bin).resolve()
-            configured_path = Path(shutil.which(str(configured)) or configured).resolve()
-            if selected_path != configured_path:
-                missing.append('--mimo-bin conflicts with existing config; explicitly update config before installation')
-        candidate = args.mimo_bin or configured or shutil.which('mimo')
-        if not candidate or not (Path(candidate).is_file() or shutil.which(str(candidate))):
-            missing.append('MiMo CLI (install it separately, then pass --mimo-bin /usr/local/bin/mimo)')
-        else:
-            args.mimo_bin = str(Path(shutil.which(str(candidate)) or candidate).resolve())
-            if not os.access(args.mimo_bin, os.X_OK):
-                missing.append('MiMo CLI must be executable')
-            if args.system and (args.mimo_bin.startswith('/root/') or args.mimo_bin.startswith('/home/')):
-                missing.append('MiMo CLI in a system-readable path outside /root and /home (ProtectHome=true)')
     if args.system and not args.no_start:
         if os.name != 'posix' or os.geteuid() != 0:
             missing.append('root for --system')
@@ -315,16 +146,12 @@ def render_units(args, template_root: Path) -> dict[str, str]:
 
 
 def provider_config_files(args) -> list[Path]:
-    cfg = effective_config(args)
-    home = Path(cfg.get('agent_runtime_home') or args.data)
-    directories = [Path(cfg['mimo_config_dir'])] if cfg.get('mimo_config_dir') else [home / '.config/mimocode', home / '.mimocode']
-    return [directory / name for directory in directories
-            for name in ('mimocode.jsonc', 'mimocode.json', 'config.jsonc', 'config.json')]
+    return []
 
 
 def validate_backup_scope(args):
     cfg = effective_config(args)
-    for key in ('mimo_workdir', 'agent_runtime_state_dir', 'knowledge_dir', 'agent_runtime_home'):
+    for key in ('knowledge_dir',):
         if cfg.get(key) and not Path(cfg[key]).resolve().is_relative_to(args.data):
             raise InstallError(f'{key} is outside --data; take a complete offline snapshot and relocate it before managed upgrades')
     if (args.prefix / '.venv').is_symlink():
@@ -402,7 +229,7 @@ def backup(args) -> Path:
 
 def validate_source(source: Path):
     files = release_files(source)
-    required = {'ayana/main.py', 'ayana/agent_runtime.py', 'deploy/installation.py', 'pyproject.toml'}
+    required = {'ayana/main.py', 'deploy/installation.py', 'pyproject.toml'}
     if not required.issubset({path.relative_to(source).as_posix() for path in files}):
         raise InstallError('incomplete source/package')
     manifest_path = source / 'RELEASE-MANIFEST.json'
@@ -447,61 +274,21 @@ def venv_python(prefix: Path) -> Path:
 
 
 def configure(args, source: Path):
-    for folder in (args.data, args.data / 'log', args.data / 'knowledge', args.data / 'agent-workspace',
-                   args.data / 'agent-runtime', args.conf_dir):
+    for folder in (args.data, args.data / 'log', args.conf_dir):
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     if all(path.parent == args.root for path in (args.prefix, args.data, args.conf_dir, args.backup_dir)):
         args.backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     config = args.conf_dir / 'config.json'
-    mode = selected_agent_mode(args)
     if not config.exists():
         initial = {'http_host': args.http_host, 'http_port': args.http_port,
-                           'ws_host': '127.0.0.1', 'ws_port': 6199, 'db_path': str(args.data / 'ayana.db'),
-                           'log_file': str(args.data / 'log/ayana.log'), 'knowledge_dir': str(args.data / 'knowledge'),
-                           'agent_runtime_home': str(args.data),
-                           'agent_runtime_state_dir': str(args.data / 'agent-runtime'),
-                           'agent_mode': mode,
-                           'mimo_serve_external': True, 'agent_tui_enabled': mode == 'mimo',
-                           'prometheus_url': 'http://127.0.0.1:9090', 'alertmanager_url': 'http://127.0.0.1:9093'}
-        if mode == 'mimo':
-            initial.update(mimo_workdir=str(args.data / 'agent-workspace'),
-                           mimo_config_dir=str(args.data / '.config/mimocode'),
-                           mimo_bin=args.mimo_bin or str(args.prefix / 'bin/mimo'))
+                   'ws_host': '127.0.0.1', 'ws_port': 6199, 'db_path': str(args.data / 'ayana.db'),
+                   'log_file': str(args.data / 'log/ayana.log'),
+                   'prometheus_url': 'http://127.0.0.1:9090', 'alertmanager_url': 'http://127.0.0.1:9093'}
         write_json(config, initial)
-    elif getattr(args, 'agent_mode', None) is not None:
-        # Called only after the old owner was observed idle/stopped and backed up.
-        # Preserve all user settings and credentials when explicitly switching.
-        if config.is_symlink():
-            raise InstallError('configuration cannot be a symlink')
-        current = read_json(config)
-        if configured_agent_mode(current) != mode:
-            current.update(agent_mode=mode, agent_tui_enabled=mode == 'mimo')
-            if mode == 'mimo':
-                current['mimo_serve_external'] = True
-                if args.mimo_bin and not current.get('mimo_bin'):
-                    current['mimo_bin'] = args.mimo_bin
-            permissions = stat.S_IMODE(config.stat().st_mode)
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=config.parent,
-                                                 prefix='.ayana-config-', delete=False) as stream:
-                    temporary = Path(stream.name)
-                    json.dump(current, stream, indent=2, ensure_ascii=False)
-                    stream.write('\n')
-                temporary.chmod(permissions)
-                os.replace(temporary, config)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
     secret_file = args.conf_dir / 'secrets.json'
     if not secret_file.exists():
         write_json(secret_file, {key: secrets.token_urlsafe(32) for key in (
-            'onewbot_token', 'webhook_token', 'web_auth_pepper', 'totp_encrypt_key', 'ssh_credential_key', 'notify_channel_key')})
-    for seed in (source / 'knowledge').glob('*.md'):
-        if seed.relative_to(source).as_posix() in {path.relative_to(source).as_posix() for path in release_files(source)}:
-            target = args.data / 'knowledge' / seed.name
-            if not target.exists():
-                shutil.copy2(seed, target)
+            'onewbot_token', 'webhook_token', 'web_auth_pepper', 'totp_encrypt_key', 'notify_channel_key')})
 
 
 def install_dependencies(args):
@@ -571,43 +358,32 @@ def health(args, units=None):
     if not metadata.is_file():
         raise InstallError('installed project metadata is missing; cannot verify the running version')
     expected = tomllib.loads(metadata.read_text(encoding='utf-8'))['project']['version']
-    mode = configured_agent_mode(effective_config(args))
     with urlopen(web_url(args) + '/health', timeout=5) as response:
         try:
             result = json.load(response)
         except ValueError as exc:
             raise InstallError('Web health returned invalid JSON') from exc
         if (response.status != 200 or not isinstance(result, dict) or result.get('ok') is not True
-                or result.get('service') != 'ayana' or result.get('version') != expected
-                or result.get('agent_mode', 'mimo') != mode):
+                or result.get('service') != 'ayana' or result.get('version') != expected):
             raise InstallError(f'Web health did not confirm Ayana v{expected}')
     if args.system and not args.no_start:
         for name in (UNITS if units is None else units):
             run('systemctl', 'is-active', '--quiet', name)
-    if mode == 'lite' and not native_status(args, require_idle=False):
-        raise InstallError('lightweight Agent runtime has not confirmed startup')
     return result
 
 
 def report_installation(args, *, running):
-    mode = selected_agent_mode(args)
-    if mode == 'lite':
-        print('Agent 模式：轻量后台值班；不安装 MiMo，不提供聊天或交互终端。')
-        print('模型配置：llm_base_url、llm_model、llm_api_key（secrets.json / AYANA_LLM_* / Web 设置）。')
-    else:
-        print('Agent 模式：MiMoCode，支持原生交互终端与自动值班。')
     if not running:
         print('Installation files prepared; services have not been started.')
         if args.no_start:
             print('No services or system accounts were changed (--no-start).')
         if not args.system:
-            print(f'Runtime: {venv_python(args.prefix)} -m ayana.agent_runtime {args.conf_dir / "config.json"}')
             print(f'Web: {venv_python(args.prefix)} -m ayana.main {args.conf_dir / "config.json"}')
         return
     version = tomllib.loads((args.prefix / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
     admin = 'sudo ' if os.environ.get('SUDO_USER') not in (None, '', 'root') else ''
     print(f'\nAyana v{version} 已启动，Web 健康检查通过。')
-    print('服务：ayana = active；ayana-agent-runtime = active')
+    print('服务：ayana = active')
     address = web_url(args)
     print(f'Web 地址：{address}')
     cfg = effective_config(args)
@@ -630,8 +406,7 @@ def report_installation(args, *, running):
     if token.is_file() and not token.is_symlink():
         print('首次注册令牌读取命令（在服务器执行）：')
         print(f'  {admin}cat {shlex.quote(str(token))}')
-    print('首次进入 Web 后设置模型接口和 API Key，并保存验证；未配置模型时 Agent 服务等待设置。')
-    print(f'查看服务：{admin}systemctl status ayana ayana-agent-runtime --no-pager')
+    print(f'查看服务：{admin}systemctl status ayana --no-pager')
 
 
 def wait_health(args, units=None):
@@ -761,25 +536,18 @@ def install(args, source: Path):
         raise InstallError('missing prerequisites: ' + '; '.join(missing))
     validate_source(source)
     validate_backup_scope(args)
-    cfg = effective_config(args)
-    if (cfg and configured_agent_mode(cfg) == 'mimo' and selected_agent_mode(args) == 'mimo'
-            and cfg.get('mimo_serve_external') is not True and not args.no_start):
-        raise InstallError('existing config must explicitly set mimo_serve_external=true before installing the independent runtime')
     existing = (args.prefix / 'ayana/main.py').exists()
     has_state = existing or (args.conf_dir / 'config.json').exists() or db_path(args).exists()
     was_ready = ensure_quiescent(args) if has_state else False
     managed = args.system and not args.no_start
     snapshot = None
-    web_stopped = runtime_stopped = False
+    web_stopped = False
     started_new = False
     try:
         if managed and has_state:
             run('systemctl', 'stop', 'ayana.service')
             web_stopped = True
             ensure_quiescent(args)
-            if (args.unit_dir / 'ayana-agent-runtime.service').is_file():
-                run('systemctl', 'stop', 'ayana-agent-runtime.service')
-            runtime_stopped = True
         if has_state:
             snapshot = backup(args)
             print(f'Backup: {snapshot}')
@@ -795,42 +563,27 @@ def install(args, source: Path):
             run('systemctl', 'daemon-reload')
             run('systemctl', 'enable', *UNITS)
             started_new = True
-            run('systemctl', 'start', 'ayana-agent-runtime.service', 'ayana.service')
+            run('systemctl', 'start', 'ayana.service')
             wait_health(args)
-            if was_ready or selected_agent_mode(args) == 'lite':
-                for attempt in range(10):
-                    try:
-                        if not native_status(args, require_idle=False):
-                            raise InstallError('Agent runtime did not return after installation')
-                        break
-                    except InstallError:
-                        if attempt == 9:
-                            raise
-                        time.sleep(1)
         report_installation(args, running=managed)
     except BaseException:
         if started_new:
             admin = 'sudo ' if os.environ.get('SUDO_USER') not in (None, '', 'root') else ''
             print('服务未通过启动检查，安装未完成。诊断：', file=sys.stderr)
-            print(f'  {admin}systemctl status ayana ayana-agent-runtime --no-pager', file=sys.stderr)
-            print(f'  {admin}journalctl -u ayana -u ayana-agent-runtime -n 60 --no-pager', file=sys.stderr)
-        if managed and (runtime_stopped or started_new):
+            print(f'  {admin}systemctl status ayana --no-pager', file=sys.stderr)
+            print(f'  {admin}journalctl -u ayana -n 60 --no-pager', file=sys.stderr)
+        if managed and (web_stopped or started_new):
             run('systemctl', 'stop', *UNITS)
         if snapshot is not None:
             restore(args, snapshot)
-        if managed and runtime_stopped:
-            run('systemctl', 'daemon-reload')
-            prior_units = read_json(snapshot / 'backup.json')['units'] if snapshot else list(UNITS)
-            if prior_units:
-                run('systemctl', 'start', *prior_units)
-        elif managed and web_stopped:
+        if managed and web_stopped:
             run('systemctl', 'start', 'ayana.service')
         raise
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument('command', nargs='?', default='install', choices=['install', 'init', 'update', 'rollback', 'status', 'health', 'migrate-layout'])
+    result.add_argument('command', nargs='?', default='install', choices=['install', 'init', 'update', 'rollback', 'status', 'health'])
     mode = result.add_mutually_exclusive_group()
     mode.add_argument('--system', action='store_true')
     mode.add_argument('--user', action='store_true')
@@ -843,9 +596,6 @@ def parser():
     result.add_argument('--service-user', default='ayana')
     result.add_argument('--http-host', default='127.0.0.1')
     result.add_argument('--http-port', type=int, default=6200)
-    result.add_argument('--mimo-bin')
-    result.add_argument('--agent-mode', choices=('mimo', 'lite'),
-                        help='Agent backend; omitted preserves the installed mode (new installs: mimo)')
     result.add_argument('--skip-pip', action='store_true')
     result.add_argument('--no-start', action='store_true')
     result.add_argument('--check', action='store_true')
@@ -892,45 +642,32 @@ def normalise(args):
 
 def main(argv=None):
     args = normalise(parser().parse_args(argv))
-    choose_agent_mode(args)
     if args.check:
         missing = environment_report(args)
         print(json.dumps({'missing_prerequisites': missing, 'installed': (args.prefix / 'ayana/main.py').is_file(),
-                          'agent_mode': selected_agent_mode(args),
                           'config_present': (args.conf_dir / 'config.json').is_file(),
                           'units_present': {name: (args.unit_dir / name).is_file() for name in UNITS}}))
         return 1 if missing else 0
     if args.command == 'status':
         print(json.dumps({'prefix': str(args.prefix), 'data': str(args.data), 'config': str(args.conf_dir / 'config.json'),
-                          'agent_mode': selected_agent_mode(args),
                           'last_backup': (args.backup_dir / 'LAST').read_text() if (args.backup_dir / 'LAST').is_file() else None}))
         return 0
     if args.command == 'health':
         health(args)
         return 0
-    if args.command == 'migrate-layout':
-        import importlib.util
-        from types import SimpleNamespace
-        spec = importlib.util.spec_from_file_location('ayana_layout_migration', Path(__file__).with_name('layout_migration.py'))
-        migration = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(migration)
-        return migration.migrate_layout(args, SimpleNamespace(**globals()))
     if args.command == 'rollback':
         snapshot = args.backup or Path((args.backup_dir / 'LAST').read_text())
         _, snapshot_meta = validate_snapshot(args, snapshot)
         validate_backup_scope(args)
         ensure_quiescent(args)
         managed = args.system and not args.no_start
-        web_stopped = runtime_stopped = False
+        web_stopped = False
         rescue = None
         try:
             if managed:
                 run('systemctl', 'stop', 'ayana.service')
                 web_stopped = True
                 ensure_quiescent(args)
-                if (args.unit_dir / 'ayana-agent-runtime.service').is_file():
-                    run('systemctl', 'stop', 'ayana-agent-runtime.service')
-                runtime_stopped = True
             rescue = backup(args)
             restore(args, snapshot)
             if managed:
@@ -940,11 +677,11 @@ def main(argv=None):
                     run('systemctl', 'start', *prior_units)
                 wait_health(args, prior_units)
         except BaseException:
-            if managed and runtime_stopped:
+            if managed and web_stopped:
                 run('systemctl', 'stop', *UNITS)
             if rescue is not None:
                 restore(args, rescue)
-            if managed and runtime_stopped:
+            if managed and web_stopped:
                 run('systemctl', 'daemon-reload')
                 rescue_units = read_json(rescue / 'backup.json')['units'] if rescue else list(UNITS)
                 if rescue_units:

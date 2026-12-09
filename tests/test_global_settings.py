@@ -1,4 +1,4 @@
-"""全局设置与一键接入 Prometheus 前置检查。"""
+﻿"""全局设置与一键接入 Prometheus 前置检查。"""
 from __future__ import annotations
 
 import json
@@ -68,12 +68,9 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.auth,
             Policy(self.db),
             None,
-            None,
-            None,
             self.prom,
             static_dir=static,
             version="t",
-            llm=self.llm,
         )
         res = self.auth.login("admin", "brand-new-password")
         self.sid = res["session_id"]
@@ -88,34 +85,29 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
             method=method,
         )
 
-    async def test_get_masks_api_key(self):
-        self.llm.api_key = "sk-secret-value-123456"
+    async def test_get_returns_monitor_urls(self):
         resp = await self.webapp.api_settings_global_get(self._req(method="GET"))
         data = json.loads(resp.text)
         self.assertTrue(data["ok"])
-        self.assertTrue(data["llm_api_key_set"])
-        self.assertNotIn("secret-value-123456", json.dumps(data))
-        self.assertIn("****", data["llm_api_key_masked"])
+        self.assertIn("prometheus_url", data)
+        self.assertIn("alertmanager_url", data)
 
-    async def test_post_persists_llm_and_prom(self):
+    async def test_post_persists_prom_and_alertmanager(self):
         resp = await self.webapp.api_settings_global_post(
             self._req(
                 {
-                    "llm_base_url": "https://api.example.com/v1",
-                    "llm_model": "mimo-test",
-                    "llm_api_key": "sk-new-key",
                     "prometheus_url": "http://10.0.0.5:9090",
+                    "alertmanager_url": "http://10.0.0.6:9093",
                 }
             )
         )
         data = json.loads(resp.text)
         self.assertTrue(data["ok"], data)
-        self.assertEqual(self.llm.base_url, "https://api.example.com/v1")
-        self.assertEqual(self.llm.model, "mimo-test")
-        self.assertEqual(self.llm.api_key, "sk-new-key")
         self.assertEqual(self.prom.base_url, "http://10.0.0.5:9090")
-        row = self.db.query_one("SELECT value FROM meta WHERE key='llm_model'")
-        self.assertEqual(row["value"], "mimo-test")
+        row = self.db.query_one("SELECT value FROM meta WHERE key='prometheus_url'")
+        self.assertEqual(row["value"], "http://10.0.0.5:9090")
+        row = self.db.query_one("SELECT value FROM meta WHERE key='alertmanager_url'")
+        self.assertEqual(row["value"], "http://10.0.0.6:9093")
 
     async def test_setup_monitor_reports_prometheus_ok(self):
         self.prom.ok = True
@@ -127,81 +119,6 @@ class GlobalSettingsTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(resp.text)
         self.assertFalse(data["prometheus_ok"])
         self.assertIn("Prometheus", data["prometheus_hint"])
-
-    async def test_ram_settings_round_trip_masks_secrets(self):
-        policy_text = json.dumps({
-            "Version": "1",
-            "Statement": [{"Effect": "Allow", "Action": ["swas-open:ListInstances", "swas-open:RebootInstance"],
-                           "Resource": "*"}],
-        }, ensure_ascii=False)
-        resp = await self.webapp.api_settings_global_post(
-            self._req({
-                "ram_connections": [
-                    {"name": "主账号-香港", "vendor": "aliyun", "enabled": True,
-                     "region": "cn-hongkong", "regions": ["cn-hongkong", "cn-beijing"],
-                     "note": "轻量机", "assets": ["sora"],
-                     "policies": [{"name": "权限表 1", "text": policy_text}],
-                     "access_key_id": "LTAI-example-id", "access_key_secret": "super-secret-value"},
-                ],
-            })
-        )
-        data = json.loads(resp.text)
-        self.assertTrue(data["ok"], data)
-        conns = data["ram_connections"]
-        self.assertEqual(len(conns), 1)
-        self.assertEqual(conns[0]["name"], "主账号-香港")
-        self.assertEqual(conns[0]["vendor"], "aliyun")
-        self.assertEqual(conns[0]["note"], "轻量机")
-        self.assertEqual(conns[0]["regions"], ["cn-hongkong", "cn-beijing"])
-        self.assertEqual(conns[0]["assets"], ["sora"])
-        self.assertEqual(conns[0]["policies"], [{"name": "权限表 1", "text": policy_text}])
-        self.assertEqual(conns[0]["allow"], ["swas-open:ListInstances", "swas-open:RebootInstance"])
-        self.assertTrue(conns[0]["access_key_set"])
-        self.assertTrue(conns[0]["id"])
-        blob = json.dumps(data)
-        self.assertNotIn("super-secret-value", blob)
-        self.assertNotIn("LTAI-example-id", blob)
-        # 同 id 空凭据保留已保存值
-        resp = await self.webapp.api_settings_global_post(
-            self._req({"ram_connections": [{"id": conns[0]["id"], "name": "主账号-香港",
-                                            "region": "cn-beijing", "policies": [{"name": "权限表 1", "text": policy_text}],
-                                            "assets": []}]})
-        )
-        data = json.loads(resp.text)
-        self.assertTrue(data["ok"], data)
-        self.assertTrue(data["ram_connections"][0]["access_key_set"])
-        self.assertEqual(data["ram_connections"][0]["region"], "cn-beijing")
-
-    async def test_ram_connections_reject_invalid_entries(self):
-        resp = await self.webapp.api_settings_global_post(
-            self._req({"ram_connections": [{"name": "x", "policies": [{"name": "p", "text": "{not json"}]}]}))
-        data = json.loads(resp.text)
-        self.assertFalse(data["ok"])
-        self.assertEqual(data["error"], "bad_ram_connections")
-        resp = await self.webapp.api_settings_global_post(
-            self._req({"ram_connections": [{"name": "", "policies": []}]}))
-        data = json.loads(resp.text)
-        self.assertFalse(data["ok"])
-        resp = await self.webapp.api_settings_global_post(
-            self._req({"ram_connections": [{"name": "x", "vendor": "aws", "policies": []}]}))
-        data = json.loads(resp.text)
-        self.assertFalse(data["ok"])
-
-    async def test_ram_test_endpoint_reports_result(self):
-        from unittest.mock import patch
-
-        fake = {"credential_ok": True, "regions": ["cn-hongkong"], "region_used": "cn-hongkong",
-                "capabilities": {"checked": 1, "allowed": ["swas-open:ListInstances"], "denied": [], "errors": {}}}
-        with patch("ayana.ram.run_connection_test", return_value=fake):
-            resp = await self.webapp.api_settings_ram_test(
-                self._req({"entry": {"name": "t", "access_key_id": "a", "access_key_secret": "b"}},
-                          path="/api/settings/ram/test"))
-        data = json.loads(resp.text)
-        self.assertTrue(data["ok"], data)
-        self.assertEqual(data["test"]["regions"], ["cn-hongkong"])
-        resp = await self.webapp.api_settings_ram_test(self._req({}, path="/api/settings/ram/test"))
-        data = json.loads(resp.text)
-        self.assertFalse(data["ok"])
 
 
 if __name__ == "__main__":

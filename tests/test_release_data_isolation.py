@@ -1,4 +1,4 @@
-"""发行版数据隔离：全新安装不得包含个人资产/业务检查/自动 runbook。"""
+"""发行版数据隔离：全新安装不得包含个人资产/业务检查。"""
 from __future__ import annotations
 
 import re
@@ -9,8 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ayana import business, health, runbook, verify_profiles
-from ayana.main import DEFAULT_ASSETS, seed_assets
+from ayana import business, health, verify_profiles
 from ayana.db import Database
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,20 +33,21 @@ class ReleaseDataIsolationTests(unittest.TestCase):
     def test_required_checks_empty(self):
         self.assertEqual(health.REQUIRED_CHECKS, {})
 
-    def test_runbook_empty(self):
-        self.assertEqual(runbook.RUNBOOK, [])
-
     def test_no_nerv_specific_verify_profile(self):
         for prof in verify_profiles.PROFILES.values():
             blob = (prof.id + prof.name + str(prof.checks)).lower()
             for tok in ("nerv", "frps", "sora", "hysteria"):
                 self.assertNotIn(tok, blob, f"profile {prof.id} leaks {tok}")
 
-    def test_default_assets_are_demo_only(self):
-        ids = [a["id"] for a in DEFAULT_ASSETS]
-        for aid in ids:
-            self.assertTrue(aid.startswith("demo-"), aid)
-            self.assertNotIn(aid.lower(), PERSONAL_TOKENS)
+    def test_no_default_assets_seeded(self):
+        import ast
+
+        src = (ROOT / "ayana" / "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        names = {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+        self.assertNotIn("seed_assets", names)
+        self.assertNotIn("demo-web", src)
+        self.assertNotIn("demo-db", src)
 
     def test_knowledge_files_have_no_personal_assets(self):
         kdir = ROOT / "knowledge"
@@ -71,34 +71,33 @@ class ReleaseDataIsolationTests(unittest.TestCase):
 
 
 class FreshInstallDbTests(unittest.TestCase):
-    def test_seed_only_demo_assets(self):
+    def test_fresh_install_seeds_no_assets(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         db = Database(Path(tmp.name) / "t.db")
         self.addCleanup(db.close)
-        seed_assets(db)
         rows = {r["id"] for r in db.query("SELECT id FROM assets")}
-        self.assertEqual(rows, {"demo-web", "demo-db"})
-        self.assertFalse(rows & {"nerv", "sora", "kanata", "yomi"})
+        self.assertEqual(rows, set())
+        self.assertFalse(rows & {"nerv", "sora", "kanata", "yomi", "demo-web", "demo-db"})
 
-    def test_ssh_asset_add_does_not_create_business_checks(self):
-        """新增 SSH 资产不得自动生成业务检查。"""
+    def test_asset_add_does_not_create_business_checks(self):
+        """新增资产不得自动生成业务检查。"""
         from ayana.db import now as db_now
 
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         db = Database(Path(tmp.name) / "t.db")
         self.addCleanup(db.close)
-        seed_assets(db)
         # 模拟用户登记与个人环境同名的资产
         db.execute(
             "INSERT INTO assets(id,display_name,read_alias,write_alias,prom_asset,host,enabled,created_at,updated_at)"
             " VALUES('nerv','nerv','nerv','nerv-exec','nerv','10.0.0.1',1,?,?)",
             (db_now(), db_now()),
         )
-        checks = db.query("SELECT id FROM checks")
-        self.assertEqual(len(checks), 0)
-        # 业务项来自 REQUIRED_CHECKS + Prometheus；当前 REQUIRED_CHECKS 为空
+        # 原生检查已随 SSH 退役；业务项只可能来自 REQUIRED_CHECKS + Prometheus
+        self.assertIsNone(db.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checks'"
+        ))
         self.assertIsNone(health.REQUIRED_CHECKS.get("nerv"))
 
     def test_prometheus_checks_without_prom_or_requirements(self):

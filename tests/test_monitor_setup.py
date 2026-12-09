@@ -1,4 +1,4 @@
-"""监控接入：账户角色、首登配置、未接入 vs 采集故障、示例资产。"""
+"""监控接入：账户角色、首登配置、未接入 vs 采集故障。"""
 from __future__ import annotations
 
 import json
@@ -13,10 +13,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ayana.auth import AuthService
 from ayana.db import Database, now
 from ayana.health import host_health
-from ayana.main import seed_assets
 from ayana.monitor import PromError
 from ayana.access import AccessControl as Policy
 from ayana.web import SESSION_COOKIE, WebApp
+
+
+def insert_asset(db, asset_id="host-a"):
+    db.execute(
+        "INSERT INTO assets(id,display_name,read_alias,write_alias,prom_asset,host,enabled,created_at,updated_at)"
+        f" VALUES('{asset_id}','Host {asset_id}','{asset_id}','{asset_id}-exec','{asset_id}','',1,?,?)",
+        (now(), now()),
+    )
 
 
 class _FakeRequest:
@@ -38,7 +45,7 @@ class AdminMonitorPermTests(unittest.TestCase):
         self.db = Database(Path(self.tmp.name) / "t.db")
         self.addCleanup(self.db.close)
         self.addCleanup(self.tmp.cleanup)
-        seed_assets(self.db)
+        insert_asset(self.db)
         self.policy = Policy(self.db)
         for username, admin in (("admin", 1), ("viewer", 0)):
             self.db.execute(
@@ -47,17 +54,17 @@ class AdminMonitorPermTests(unittest.TestCase):
             )
 
     def test_admin_has_monitor_read_caps(self):
-        for cap in ("asset.summary", "probe.status", "promconfig.read", "node_exporter.manage"):
+        for cap in ("asset.summary", "probe.status", "promconfig.read", "promconfig.write"):
             d = self.policy.check(
                 subject_type="web_user",
                 subject_id="admin",
                 capability=cap,
-                asset_id="demo-web",
+                asset_id="host-a",
                 object_id="*",
             )
             self.assertTrue(d["allowed"], f"{cap} should be allowed for admin, got {d}")
 
-    def test_seed_assets_does_not_create_permission_rules(self):
+    def test_no_legacy_permission_tables(self):
         # 旧 permissions/agent_ceiling 表已删除；注册/播种不再写授权规则
         self.assertIsNone(self.db.query_one(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='permissions'"
@@ -67,9 +74,9 @@ class AdminMonitorPermTests(unittest.TestCase):
         ))
 
     def test_viewer_can_read_monitor_but_cannot_manage_it(self):
-        args = dict(subject_type="web_user", subject_id="viewer", asset_id="demo-web")
+        args = dict(subject_type="web_user", subject_id="viewer", asset_id="host-a")
         self.assertTrue(self.policy.check(**args, capability="probe.status")["allowed"])
-        self.assertFalse(self.policy.check(**args, capability="node_exporter.manage")["allowed"])
+        self.assertFalse(self.policy.check(**args, capability="promconfig.write")["allowed"])
 
     def test_unknown_account_denied(self):
         self.assertFalse(self.policy.check(subject_type="web_user", subject_id="absent",
@@ -97,17 +104,6 @@ class StatusSemanticsTests(unittest.TestCase):
         )
         self.assertEqual(hh["state"], "not_configured")
 
-    def test_sample_asset_helper(self):
-        self.assertTrue(
-            WebApp._is_sample_asset({"id": "demo-web", "host": ""})
-        )
-        self.assertFalse(
-            WebApp._is_sample_asset({"id": "nerv", "host": "10.0.0.1"})
-        )
-        self.assertFalse(
-            WebApp._is_sample_asset({"id": "demo-web", "host": "10.0.0.2"})
-        )
-
 
 class SetupMonitorApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -115,7 +111,7 @@ class SetupMonitorApiTests(unittest.IsolatedAsyncioTestCase):
         self.db = Database(Path(self.tmp.name) / "t.db")
         self.addCleanup(self.db.close)
         self.addCleanup(self.tmp.cleanup)
-        seed_assets(self.db)
+        insert_asset(self.db)
         self.auth = AuthService(self.db, pepper="p", session_ttl=3600, max_failed=5, lockout=60)
         self.bootstrap = self.auth.ensure_bootstrap_admin("admin")
         self.uid = int(self.db.query_one("SELECT id FROM users WHERE username='admin'")["id"])
@@ -133,8 +129,6 @@ class SetupMonitorApiTests(unittest.IsolatedAsyncioTestCase):
             self.db,
             self.auth,
             Policy(self.db),
-            None,
-            None,
             None,
             _Prom(),
             static_dir=static,
@@ -213,16 +207,14 @@ class SetupMonitorApiTests(unittest.IsolatedAsyncioTestCase):
             return [], []
 
         self.webapp._prom_business_items = _prom_items
-        self.webapp._native_business_states = lambda aid: []
         self.webapp._monitor_firing = lambda: {}
 
-        req = self._req(sess, sid, path="/api/monitor/host/demo-web")
-        req.match_info = {"asset_id": "demo-web"}
+        req = self._req(sess, sid, path="/api/monitor/host/host-a")
+        req.match_info = {"asset_id": "host-a"}
         resp = await self.webapp.api_monitor_host(req)
         data = json.loads(resp.text)
         self.assertTrue(data["ok"], data)
         self.assertTrue(data.get("monitor_not_configured"))
-        self.assertTrue(data.get("sample"))
 
     async def test_setup_requires_admin(self):
         self.auth.create_user("bob", "password-bob", is_admin=False)

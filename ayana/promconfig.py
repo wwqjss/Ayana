@@ -42,22 +42,6 @@ class PromConfigError(Exception):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
-def _python_exec_token(script: str) -> str:
-    """Encode fixed Python scripts as one token accepted by SSHTransport."""
-    encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-    return f"exec(__import__('base64').b64decode({encoded!r}))"
-
-
-def _listens_on_9100(result: Any) -> bool:
-    if not getattr(result, "ok", False):
-        return False
-    for line in (getattr(result, "output", "") or "").splitlines():
-        fields = line.split()
-        if len(fields) >= 4 and fields[0] == "LISTEN" and fields[3].endswith(":9100"):
-            return True
-    return False
-
-
 def safe_rel_path(rel: str) -> str:
     """只允许受控相对路径；拒绝 ..、绝对路径、元字符。"""
     rel = (rel or "").replace("\\", "/").strip()
@@ -75,86 +59,6 @@ def safe_file_name(name: str) -> str:
     if not _SAFE_NAME_RE.fullmatch(name):
         raise PromConfigError("bad_file_name", name)
     return name
-
-
-def is_private_host(host: str) -> bool:
-    """目标地址是否为本机/内网（避免 9100 默认暴露公网）。"""
-    h = (host or "").strip().lower()
-    if not h:
-        return False
-    if h in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
-        return h != "0.0.0.0"
-    # IPv4 私网 / 环回
-    m = re.match(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$", h)
-    if m:
-        a, b = int(m.group(1)), int(m.group(2))
-        if a == 10 or a == 127:
-            return True
-        if a == 172 and 16 <= b <= 31:
-            return True
-        if a == 192 and b == 168:
-            return True
-        return False
-    # 主机名：默认视为内网（由部署环境保证），拒绝明显公网监听写法
-    return not h.startswith("0.")
-
-
-def assert_safe_listen_address(addr: str, *, allow_non_private: bool = False) -> str:
-    """严格校验 node_exporter 监听地址：仅 IP:port，禁止公网/控制字符/额外参数。"""
-    import ipaddress
-
-    raw = addr or ""
-    if any(ord(c) < 32 for c in raw) or any(c in raw for c in " \t\n\r;|&$`\"'"):
-        raise PromConfigError("bad_listen_address", "illegal_chars")
-    addr = raw.strip()
-    if not addr:
-        raise PromConfigError("bad_listen_address", "empty")
-    if addr.count(":") < 1:
-        raise PromConfigError("bad_listen_address", addr)
-    # [ipv6]:port 或 ipv4:port / host:port
-    if addr.startswith("["):
-        if "]" not in addr or "]: " in addr:
-            raise PromConfigError("bad_listen_address", addr)
-        host_part, _, port_s = addr[1:].partition("]:")
-        host = host_part
-    else:
-        host, _, port_s = addr.rpartition(":")
-    try:
-        port = int(port_s)
-    except ValueError as e:
-        raise PromConfigError("bad_listen_port", port_s) from e
-    if not (1 <= port <= 65535):
-        raise PromConfigError("bad_listen_port", port_s)
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError as e:
-        # 域名默认拒绝，避免公网域名被当内网
-        raise PromConfigError("listen_host_not_ip", host) from e
-    if ip.is_unspecified:  # 0.0.0.0 / ::
-        if not allow_non_private:
-            raise PromConfigError("listen_public_forbidden", addr)
-        return addr
-
-    def _ok_listen(a) -> bool:
-        if a.is_loopback:
-            return True
-        if a.version == 4:
-            # RFC1918，排除链路本地/保留
-            return bool(a.is_private and not a.is_link_local and not a.is_reserved)
-        # IPv6 仅 ULA fc00::/7
-        s = a.compressed.lower()
-        return s.startswith("fd") or s.startswith("fc")
-
-    if not allow_non_private:
-        if ip.version == 6 and ip.ipv4_mapped is not None:
-            if not _ok_listen(ip.ipv4_mapped):
-                raise PromConfigError("listen_public_forbidden", addr)
-        elif not _ok_listen(ip):
-            raise PromConfigError("listen_public_forbidden", addr)
-    # 规范化输出
-    if ip.version == 6:
-        return f"[{ip}]:{port}"
-    return f"{ip}:{port}"
 
 
 # ---------------------------------------------------------------------------
@@ -724,99 +628,6 @@ class LocalConfigFS:
         return {"mode": "local", "base_dir": str(self.base)}
 
 
-class SSHConfigFS:
-    """经受控 SSH 读写远端 Prometheus 目录。相对路径 + 沙箱。"""
-
-    def __init__(self, asset_id: str, transport: Any, remote_base: str):
-        if not asset_id:
-            raise PromConfigError("ssh_asset_required")
-        self.asset_id = asset_id
-        self.transport = transport
-        base = (remote_base or "").strip()
-        if not base.startswith("/") or ".." in base.split("/"):
-            raise PromConfigError("bad_remote_base", remote_base)
-        self.remote_base = base.rstrip("/")
-
-    def _remote(self, rel: str) -> str:
-        rel = safe_rel_path(rel)
-        return f"{self.remote_base}/{rel}"
-
-    async def read_text(self, rel: str) -> str:
-        remote = self._remote(rel)
-        # 固定命令形态：cat + 受控路径（路径来自沙箱，不含元字符）
-        res = await self.transport.probe(self.asset_id, ["cat", remote], timeout=15)
-        if not getattr(res, "ok", False):
-            out = getattr(res, "output", "") or ""
-            if "No such file" in out or "cannot open" in out:
-                raise PromConfigError("not_found", rel)
-            raise PromConfigError("ssh_read_failed", out[:300])
-        return getattr(res, "output", "")
-
-    async def write_text(self, rel: str, content: str) -> None:
-        # 无 shell 元字符/空格的固定 argv 写入（兼容 SSHTransport 严格 token 校验）
-        import base64 as _b64
-
-        remote = self._remote(rel)
-        parent = remote.rsplit("/", 1)[0]
-        # mkdir -p <parent>
-        r1 = await self.transport.exec(self.asset_id, ["mkdir", "-p", parent], timeout=15)
-        if not getattr(r1, "ok", False):
-            raise PromConfigError("ssh_mkdir_failed", (getattr(r1, "output", "") or "")[:200])
-        b64 = _b64.b64encode(content.encode("utf-8")).decode("ascii")
-        # python3 -c 无空格脚本：写临时文件并原子替换
-        tmp = f"{remote}.tmp.{secrets.token_hex(4)}"
-        script = (
-            "import base64,os\n"
-            f"p={remote!r}\n"
-            f"t={tmp!r}\n"
-            f"with open(t,'wb') as f: f.write(base64.b64decode({b64!r}))\n"
-            "os.replace(t,p)"
-        )
-        code = _python_exec_token(script)
-        # 安全：code 作为单一 argv，不含空格/元字符（repr 路径与 base64 无空格）
-        if any(c in code for c in " \t\n;|&$`"):
-            # 路径或内容意外引入空白时降级拒绝，避免放开 sh -c
-            raise PromConfigError("ssh_write_token_unsafe", rel)
-        res = await self.transport.exec(self.asset_id, ["python3", "-c", code], timeout=25)
-        if not getattr(res, "ok", False):
-            raise PromConfigError("ssh_write_failed", (getattr(res, "output", "") or "")[:300])
-
-    async def list_dir(self, rel: str) -> list[str]:
-        remote = self._remote(rel) if rel not in ("", ".") else self.remote_base
-        res = await self.transport.probe(self.asset_id, ["ls", "-1", remote], timeout=12)
-        if not getattr(res, "ok", False):
-            return []
-        out = getattr(res, "output", "") or ""
-        return sorted(x for x in out.splitlines() if x.strip())
-
-    async def exists(self, rel: str) -> bool:
-        try:
-            await self.read_text(rel)
-            return True
-        except PromConfigError as e:
-            if e.code == "not_found":
-                return False
-            # 目录等
-            return False
-
-    async def mkdir(self, rel: str) -> None:
-        remote = self._remote(rel)
-        await self.transport.exec(self.asset_id, ["mkdir", "-p", remote], timeout=12)
-
-    async def remove(self, rel: str) -> None:
-        remote = self._remote(rel)
-        res = await self.transport.exec(self.asset_id, ["rm", "-f", remote], timeout=15)
-        if not getattr(res, "ok", False):
-            raise PromConfigError("ssh_remove_failed", rel)
-
-    def describe(self) -> dict[str, Any]:
-        return {
-            "mode": "ssh",
-            "asset_id": self.asset_id,
-            "remote_base": self.remote_base,
-        }
-
-
 # ---------------------------------------------------------------------------
 # 规则模板
 # ---------------------------------------------------------------------------
@@ -865,7 +676,7 @@ ALERT_TEMPLATES: list[AlertTemplate] = [
         id="disk_high",
         name="磁盘使用率过高",
         metric="disk",
-        default_expr='(1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}) * 100 > 85',
+        default_expr='(1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|fuse.*"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|fuse.*"}) * 100 > 85',
         default_for="10m",
         default_severity="warning",
         description="文件系统使用率过高（默认阈值 85%）",
@@ -981,48 +792,6 @@ def _config_ref(rel: str, prefix: str | None = None) -> str:
     return p + rel
 
 
-def _resolve_send_file(transport: Any):
-    """多层 transport 包装时，找到真正的 send_file。"""
-    if transport is None:
-        return None
-    fn = getattr(transport, "send_file", None)
-    if callable(fn):
-        return fn
-    for attr in ("_ssh", "ssh", "inner", "_transport", "transport"):
-        inner = getattr(transport, attr, None)
-        if inner is not None and inner is not transport:
-            fn = getattr(inner, "send_file", None)
-            if callable(fn):
-                return fn
-    return None
-
-
-async def _retry_exec(transport: Any, asset_id: str, tokens: list[str], *, timeout: float = 20.0, tries: int = 3):
-    """SSH 偶发 kex reset：仅对只读安全命令重试。
-
-    P4.2：写入类 tokens 一律单次执行，禁止盲重试导致双写；
-    timeout/结果未知的返回不得当作可重试失败。
-    """
-    from .msgentry import classify_command
-
-    cls = classify_command(list(tokens or []))
-    is_write = cls != "read"
-    if is_write:
-        tries = 1
-    last = None
-    for i in range(tries):
-        try:
-            r = await transport.exec(asset_id, tokens, timeout=timeout)
-            if getattr(r, "ok", False) or i == tries - 1:
-                return r
-            last = r
-        except Exception as e:
-            last = e
-        await asyncio.sleep(1.5 * (i + 1))
-    if isinstance(last, Exception):
-        raise last
-    return last
-
 
 class PromConfigService:
     def __init__(
@@ -1031,28 +800,21 @@ class PromConfigService:
         fs: ConfigFS,
         *,
         prom: Any | None = None,
-        transport: Any | None = None,
         promtool_bin: str = "promtool",
         reload_url: str = "",
         config_path_prefix: str = "/etc/prometheus/",
-        local_assets: list[str] | None = None,
         require_promtool: bool = True,
     ):
         self.db = db
         self.fs = fs
         self.prom = prom
-        self.transport = transport
         self.promtool_bin = promtool_bin or "promtool"
         self.reload_url = (reload_url or "").rstrip("/")
         self.config_path_prefix = config_path_prefix if config_path_prefix.endswith("/") else config_path_prefix + "/"
-        self.local_assets = [str(a).strip() for a in (local_assets or []) if str(a).strip()]
         self.require_promtool = bool(require_promtool)
         self._write_lock = asyncio.Lock()
         self._last_good: dict[str, str] = {}  # path -> content
         self._txn_seq = 0
-
-    def cfg_local_assets(self) -> list[str]:
-        return list(self.local_assets)
 
     # ---- 审计 ----
 
@@ -1811,11 +1573,8 @@ class PromConfigService:
         return {"ok": True, **result}
 
     async def _run_promtool_check(self) -> dict[str, Any]:
-        """在配置所在环境执行 promtool check config / rules。"""
-        mode = self.fs.describe().get("mode")
-        if mode == "local":
-            return await self._promtool_local()
-        return await self._promtool_remote()
+        """在配置所在目录执行 promtool check config / rules。"""
+        return await self._promtool_local()
 
     def _promtool_candidates(self) -> list[list[str]]:
         """promtool 命令候选：配置路径 → 常见安装位置 → 容器内。"""
@@ -1918,17 +1677,6 @@ class PromConfigService:
             "detail": last_err,
         }
 
-    async def _promtool_remote(self) -> dict[str, Any]:
-        if not self.transport:
-            return {"ok": not self.require_promtool, "error": "no_transport" if self.require_promtool else ""}
-        asset = self.fs.describe().get("asset_id")
-        remote_cfg = self.fs.describe().get("remote_base") + "/" + CONFIG_FILE
-        res = await self.transport.exec(
-            asset, [self.promtool_bin, "check", "config", remote_cfg], timeout=25
-        )
-        out = getattr(res, "output", "") or ""
-        return {"ok": bool(getattr(res, "ok", False)), "output": out[:1000]}
-
     async def _try_reload(self) -> dict[str, Any]:
         """POST /-/reload 热重载；失败返回错误。"""
         base = ""
@@ -1984,602 +1732,6 @@ class PromConfigService:
             return safe_rel_path(name)
         except PromConfigError:
             return ""
-
-    # ---- Node Exporter ----
-
-    async def _ensure_node_exporter_user(self, asset_id: str, transport: Any) -> None:
-        result = await transport.probe(asset_id, ["id", "-u", "node_exporter"], timeout=10)
-        if getattr(result, "ok", False):
-            return
-        result = await transport.exec(
-            asset_id,
-            ["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "node_exporter"],
-            timeout=20,
-        )
-        if not getattr(result, "ok", False):
-            raise PromConfigError("node_exporter_user_failed", (getattr(result, "output", "") or "")[:200])
-
-    async def node_exporter_status(self, asset_id: str, transport: Any) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "asset_id": asset_id,
-            "installed": False,
-            "active": False,
-            "port_9100": False,
-            "mode": "",
-        }
-        # 优先识别 Docker 容器（常见：node-exporter / node_exporter）
-        for cname in ("node-exporter", "node_exporter"):
-            try:
-                r = await transport.probe(
-                    asset_id,
-                    ["docker", "inspect", "-f", "{{.State.Running}}", cname],
-                    timeout=10,
-                )
-                txt = (getattr(r, "output", "") or "").strip()
-                if getattr(r, "ok", False) and txt in ("true", "false"):
-                    out["mode"] = f"docker:{cname}"
-                    out["installed"] = True
-                    out["active"] = txt == "true"
-                    break
-            except Exception:
-                continue
-        if not out["mode"]:
-            try:
-                r1 = await transport.probe(asset_id, ["systemctl", "is-active", "node_exporter"], timeout=10)
-                out["active"] = bool(getattr(r1, "ok", False)) and (getattr(r1, "output", "") or "").strip() == "active"
-                out["mode"] = "systemd"
-            except Exception as e:
-                out["error_active"] = str(e)[:120]
-        try:
-            r2 = await transport.probe(
-                asset_id, ["ss", "-H", "-lnt", "sport", "=", "9100"], timeout=10
-            )
-            out["port_9100"] = _listens_on_9100(r2)
-        except Exception as e:
-            out["error_port"] = str(e)[:120]
-        if out["mode"] == "systemd":
-            try:
-                r3 = await transport.probe(
-                    asset_id, ["systemctl", "show", "node_exporter", "--property=LoadState,UnitFileState", "--value"],
-                    timeout=10,
-                )
-                txt = (getattr(r3, "output", "") or "").strip()
-                out["load_state"] = txt
-                out["installed"] = bool(getattr(r3, "ok", False)) and "not-found" not in txt and bool(txt)
-            except Exception as e:
-                out["error_load"] = str(e)[:120]
-        out["running"] = bool(out.get("active") and out.get("port_9100"))
-        return out
-
-    async def node_exporter_control(
-        self,
-        *,
-        asset_id: str,
-        action: str,
-        transport: Any,
-        actor: str = "web",
-        listen_address: str = "127.0.0.1:9100",
-        allow_non_private: bool = False,
-    ) -> dict[str, Any]:
-        """安装/启动/停止 Node Exporter。命令固定，禁止任意参数。"""
-        if action not in ("install", "start", "stop", "check"):
-            raise PromConfigError("bad_action", action)
-        if action == "check":
-            return await self.node_exporter_status(asset_id, transport)
-        if action == "install":
-            listen_address = assert_safe_listen_address(
-                listen_address, allow_non_private=allow_non_private
-            )
-        # 写操作审计
-        self._audit(
-            "web_user",
-            actor,
-            f"node_exporter_{action}",
-            {"asset_id": asset_id, "listen": listen_address if action == "install" else ""},
-        )
-        if action in ("start", "stop"):
-            verb = action
-            st = await self.node_exporter_status(asset_id, transport)
-            mode = st.get("mode") or ""
-            if mode.startswith("docker:"):
-                cname = mode.split(":", 1)[1]
-                # 固定容器名白名单
-                if cname not in ("node-exporter", "node_exporter"):
-                    raise PromConfigError("bad_container", cname)
-                res = await transport.exec(asset_id, ["docker", verb, cname], timeout=20)
-            else:
-                res = await transport.exec(asset_id, ["systemctl", verb, "node_exporter"], timeout=20)
-            ok = bool(getattr(res, "ok", False))
-            if not ok:
-                raise PromConfigError("node_exporter_ctl_failed", (getattr(res, "output", "") or "")[:200])
-            return {
-                "ok": True,
-                "action": action,
-                "mode": mode,
-                "output": (getattr(res, "output", "") or "")[:200],
-            }
-
-        # install：固定步骤；默认监听 127.0.0.1:9100
-        steps: list[dict[str, Any]] = []
-        # 1) 已存在则不重复安装
-        st = await self.node_exporter_status(asset_id, transport)
-        if st.get("installed") and st.get("active"):
-            return {"ok": True, "skipped": "already_installed", "status": st}
-        if (st.get("mode") or "").startswith("docker:"):
-            # Docker 已装：只启动，不写 systemd unit
-            cname = st["mode"].split(":", 1)[1]
-            res = await transport.exec(asset_id, ["docker", "start", cname], timeout=20)
-            steps.append(
-                {
-                    "step": "docker_start",
-                    "ok": bool(getattr(res, "ok", False)),
-                    "output": (getattr(res, "output", "") or "")[:200],
-                }
-            )
-            if steps[-1]["ok"]:
-                return {
-                    "ok": True,
-                    "action": "install",
-                    "skipped": "docker_already_present",
-                    "steps": steps,
-                    "status": await self.node_exporter_status(asset_id, transport),
-                }
-            raise PromConfigError("node_exporter_install_failed", steps[-1]["output"])
-        if st.get("installed") and not st.get("active") and st.get("mode") == "systemd":
-            res = await transport.exec(asset_id, ["systemctl", "start", "node_exporter"], timeout=20)
-            if not getattr(res, "ok", False):
-                raise PromConfigError("node_exporter_ctl_failed", (getattr(res, "output", "") or "")[:200])
-            return {
-                "ok": True,
-                "action": "install",
-                "skipped": "already_installed_start_only",
-                "status": await self.node_exporter_status(asset_id, transport),
-            }
-        # 2) 优先 docker run（本地已有镜像则不拉外网）
-        dr = await transport.exec(
-            asset_id,
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                "node-exporter",
-                "--restart",
-                "unless-stopped",
-                "--net",
-                "host",
-                "prom/node-exporter:latest",
-            ],
-            timeout=90,
-        )
-        steps.append(
-            {
-                "step": "docker_run",
-                "ok": bool(getattr(dr, "ok", False)),
-                "output": (getattr(dr, "output", "") or "")[:300],
-            }
-        )
-        if steps[-1]["ok"]:
-            return {
-                "ok": True,
-                "action": "install",
-                "method": "docker",
-                "steps": steps,
-                "status": await self.node_exporter_status(asset_id, transport),
-            }
-        # 3) 本机二进制 + systemd
-        bin_path = ""
-        for p in (
-            "/usr/local/bin/node_exporter",
-            "/usr/bin/node_exporter",
-            "/bin/node_exporter",
-        ):
-            rchk = await transport.probe(asset_id, ["test", "-x", p], timeout=8)
-            if getattr(rchk, "ok", False):
-                bin_path = p
-                break
-        if not bin_path:
-            raise PromConfigError(
-                "node_exporter_binary_missing",
-                "need docker image prom/node-exporter or /usr/local/bin/node_exporter",
-            )
-        # 2) 写 unit 文件（固定内容，监听地址经校验）；固定 argv，无 sh -c
-        await self._ensure_node_exporter_user(asset_id, transport)
-        unit = _node_exporter_unit(listen_address, bin_path)
-        res = await transport.exec(asset_id, _node_exporter_write_tokens(unit), timeout=25)
-        steps.append(
-            {
-                "step": "install_unit",
-                "ok": bool(getattr(res, "ok", False)),
-                "output": (getattr(res, "output", "") or "")[:400],
-            }
-        )
-        if not steps[-1]["ok"]:
-            raise PromConfigError("node_exporter_install_failed", steps[-1]["output"])
-        for cmd in (
-            ["systemctl", "daemon-reload"],
-            ["systemctl", "enable", "node_exporter"],
-            ["systemctl", "start", "node_exporter"],
-        ):
-            r = await transport.exec(asset_id, cmd, timeout=20)
-            steps.append(
-                {
-                    "step": cmd[0] + "_" + cmd[1],
-                    "ok": bool(getattr(r, "ok", False)),
-                    "output": (getattr(r, "output", "") or "")[:200],
-                }
-            )
-            if not steps[-1]["ok"]:
-                raise PromConfigError("node_exporter_install_failed", steps[-1]["output"])
-        st2 = await self.node_exporter_status(asset_id, transport)
-        return {"ok": True, "action": "install", "steps": steps, "status": st2}
-
-    async def register_node_target(
-        self,
-        *,
-        asset_id: str,
-        address: str,
-        labels: dict[str, str] | None = None,
-        actor: str = "web",
-    ) -> dict[str, Any]:
-        """将已有 Node Exporter 注册为监控目标（file_sd）。"""
-        labels = dict(labels or {})
-        labels.setdefault("asset", asset_id)
-        labels.setdefault("job_type", "node_exporter")
-        return await self.add_target(address=address, labels=labels, actor=actor)
-
-    async def detect_exporter(self, asset_id: str, transport: Any) -> dict[str, Any]:
-        """检测目标机安装条件：Docker / 二进制 / systemd。"""
-        out: dict[str, Any] = {
-            "asset_id": asset_id,
-            "docker": False,
-            "binary": "",
-            "systemd": False,
-            "port_9100": False,
-            "running": False,
-            "recommend": "binary",
-            "reason": "",
-        }
-        # docker?
-        try:
-            r = await transport.probe(asset_id, ["docker", "version", "--format", "{{.Server.Version}}"], timeout=10)
-            out["docker"] = bool(getattr(r, "ok", False))
-        except Exception:
-            out["docker"] = False
-        # 本机二进制？
-        for p in (
-            "/usr/local/bin/node_exporter",
-            "/usr/bin/node_exporter",
-            "/bin/node_exporter",
-        ):
-            try:
-                r = await transport.probe(asset_id, ["test", "-x", p], timeout=8)
-                if getattr(r, "ok", False):
-                    version = await transport.probe(asset_id, [p, "--version"], timeout=8)
-                    if getattr(version, "ok", False):
-                        out["binary"] = p
-                        break
-                    out["binary_error"] = f"{p}: version check failed"
-            except Exception:
-                continue
-        try:
-            r = await transport.probe(asset_id, ["systemctl", "--version"], timeout=8)
-            out["systemd"] = bool(getattr(r, "ok", False))
-        except Exception:
-            out["systemd"] = False
-        try:
-            r = await transport.probe(asset_id, ["ss", "-H", "-lnt", "sport", "=", "9100"], timeout=8)
-            out["port_9100"] = _listens_on_9100(r)
-        except Exception:
-            pass
-        st = await self.node_exporter_status(asset_id, transport)
-        out["running"] = bool(st.get("running"))
-        out["status"] = st
-        # 推荐
-        if out["running"] or (out["port_9100"] and out["binary"]):
-            out["recommend"] = "none"
-            out["reason"] = "already_running" if out["running"] else "already_listening"
-        elif out["docker"]:
-            out["recommend"] = "docker"
-            out["reason"] = "docker_available"
-        elif out["binary"] or self.package_binary():
-            out["recommend"] = "binary"
-            out["reason"] = "binary_available" if out["binary"] else "package_available"
-        else:
-            out["recommend"] = "none"
-            out["reason"] = "no_docker_no_binary"
-        return out
-
-    def package_binary(self) -> str:
-        """管理机统一安装包路径（可选配置）。"""
-        for p in (
-            getattr(self, "package_dir", "") or "",
-            "/opt/ayana/data/packages/node_exporter/node_exporter",
-            "/data/ayana/packages/node_exporter/node_exporter",
-            "/opt/ayana/packages/node_exporter/node_exporter",
-        ):
-            if p and Path(p).is_file():
-                return p
-        return ""
-
-    async def install_exporter(
-        self,
-        *,
-        asset_id: str,
-        method: str,
-        transport: Any,
-        actor: str = "web",
-        listen_address: str = "0.0.0.0:9100",
-        allow_non_private: bool = True,
-    ) -> dict[str, Any]:
-        """按推荐方式安装：docker | binary | auto。"""
-        det = await self.detect_exporter(asset_id, transport)
-        if det.get("running") or (det.get("port_9100") and det.get("binary")):
-            return {
-                "ok": True,
-                "skipped": "already_running",
-                "detect": det,
-                "status": det.get("status") or {},
-            }
-        if method in ("", "auto"):
-            method = det.get("recommend") or "binary"
-        if method == "none":
-            raise PromConfigError("no_install_method", det.get("reason") or "")
-        existing = det.get("status") or {}
-        can_start_existing = str(existing.get("mode") or "").startswith("docker:")
-        if existing.get("installed") and not existing.get("active") and can_start_existing:
-            await self.node_exporter_control(
-                asset_id=asset_id, action="start", transport=transport, actor=actor
-            )
-            return {"ok": True, "method": method, "skipped": "already_installed_start_only", "status": await self.node_exporter_status(asset_id, transport), "detect": det}
-        steps: list[dict[str, Any]] = []
-        self._audit(
-            "web_user",
-            actor,
-            "node_exporter_install",
-            {"asset_id": asset_id, "method": method, "listen": listen_address},
-        )
-        if method == "docker":
-            listen = assert_safe_listen_address(listen_address, allow_non_private=allow_non_private)
-            res = await transport.exec(
-                asset_id,
-                [
-                    "docker",
-                    "run",
-                    "-d",
-                    "--name",
-                    "node-exporter",
-                    "--restart",
-                    "unless-stopped",
-                    "--net",
-                    "host",
-                    "prom/node-exporter:latest",
-                    "--web.listen-address=" + listen,
-                ],
-                timeout=90,
-            )
-            steps.append({"step": "docker_run", "ok": bool(getattr(res, "ok", False)), "output": (getattr(res, "output", "") or "")[:300]})
-            if not steps[-1]["ok"]:
-                raise PromConfigError("install_failed", steps[-1]["output"])
-        elif method == "binary":
-            bin_path = det.get("binary") or ""
-            if not bin_path:
-                for p in (
-                    "/usr/local/bin/node_exporter",
-                    "/usr/bin/node_exporter",
-                    "/bin/node_exporter",
-                ):
-                    try:
-                        rk = await transport.probe(asset_id, ["test", "-x", p], timeout=10)
-                        if getattr(rk, "ok", False):
-                            version = await transport.probe(asset_id, [p, "--version"], timeout=10)
-                            if getattr(version, "ok", False):
-                                bin_path = p
-                                break
-                    except Exception:
-                        continue
-            if not bin_path:
-                local = self.package_binary()
-                if not local:
-                    raise PromConfigError("package_missing", "node_exporter binary not in package store")
-                send = _resolve_send_file(transport)
-                if not send:
-                    raise PromConfigError(
-                        "send_file_unsupported",
-                        f"transport cannot push binary ({type(transport).__name__})",
-                    )
-                remote = "/usr/local/bin/node_exporter"
-                # 先推到 /tmp 再 mv，避开 SELinux/直接写系统路径问题
-                r = await send(asset_id, local, "/tmp/node_exporter", timeout=180)
-                steps.append({"step": "push_binary", "ok": bool(getattr(r, "ok", False)), "output": (getattr(r, "output", "") or "")[:300]})
-                if not steps[-1]["ok"]:
-                    raise PromConfigError("push_binary_failed", steps[-1]["output"])
-                expected_hash = hashlib.sha256(Path(local).read_bytes()).hexdigest()
-                checksum = await transport.probe(asset_id, ["sha256sum", "/tmp/node_exporter"], timeout=20)
-                actual_hash = (getattr(checksum, "output", "") or "").split()
-                if not getattr(checksum, "ok", False) or not actual_hash or actual_hash[0] != expected_hash:
-                    raise PromConfigError("binary_checksum_failed", "uploaded node_exporter does not match package")
-                for cmd in (
-                    ["chmod", "755", "/tmp/node_exporter"],
-                    ["mv", "/tmp/node_exporter", remote],
-                    ["chmod", "755", remote],
-                    ["chcon", "-t", "bin_t", remote],
-                ):
-                    rr = await transport.exec(asset_id, cmd, timeout=20)
-                    steps.append({"step": cmd[0], "ok": bool(getattr(rr, "ok", False)), "output": (getattr(rr, "output", "") or "")[:120]})
-                    if cmd[0] != "chcon" and not steps[-1]["ok"]:
-                        raise PromConfigError("install_failed", steps[-1]["output"])
-                    if cmd == ["chmod", "755", "/tmp/node_exporter"]:
-                        version = await transport.probe(asset_id, ["/tmp/node_exporter", "--version"], timeout=10)
-                        if not getattr(version, "ok", False):
-                            raise PromConfigError("binary_invalid", "node_exporter package cannot run on target host")
-                bin_path = remote
-            listen = assert_safe_listen_address(listen_address, allow_non_private=allow_non_private)
-            await self._ensure_node_exporter_user(asset_id, transport)
-            unit = _node_exporter_unit(listen, bin_path)
-            res = await transport.exec(asset_id, _node_exporter_write_tokens(unit), timeout=25)
-            steps.append({"step": "write_unit", "ok": bool(getattr(res, "ok", False)), "output": (getattr(res, "output", "") or "")[:200]})
-            if not steps[-1]["ok"]:
-                raise PromConfigError("install_failed", steps[-1]["output"])
-            for cmd in (
-                ["systemctl", "daemon-reload"],
-                ["systemctl", "enable", "node_exporter"],
-                ["systemctl", "reset-failed", "node_exporter"],
-                ["systemctl", "restart" if existing.get("active") else "start", "node_exporter"],
-            ):
-                r = await transport.exec(asset_id, cmd, timeout=20)
-                steps.append({"step": cmd[1], "ok": bool(getattr(r, "ok", False)), "output": (getattr(r, "output", "") or "")[:150]})
-                if not steps[-1]["ok"]:
-                    raise PromConfigError("install_failed", steps[-1]["output"])
-        else:
-            raise PromConfigError("bad_method", method)
-        st = await self.node_exporter_status(asset_id, transport)
-        return {"ok": True, "method": method, "steps": steps, "status": st, "detect": det}
-
-    async def adopt_node(
-        self,
-        *,
-        asset_id: str,
-        address: str = "",
-        transport: Any,
-        actor: str = "web",
-        listen_address: str = "127.0.0.1:9100",
-        allow_non_private: bool = False,
-    ) -> dict[str, Any]:
-        """一键接入监控：检查 → 必要时安装/启动 → 注册目标。"""
-        steps: list[dict[str, Any]] = []
-        det = await self.detect_exporter(asset_id, transport)
-        st = det.get("status") or {}
-        steps.append({"step": "check", "ok": True, "detail": st})
-        if not (det.get("running") or (det.get("port_9100") and det.get("binary"))):
-            inst = await self.install_exporter(
-                asset_id=asset_id,
-                method="auto",
-                transport=transport,
-                actor=actor,
-                listen_address=listen_address,
-                allow_non_private=allow_non_private,
-            )
-            steps.append({"step": "install", "ok": bool(inst.get("ok")), "detail": inst})
-            st = await self.node_exporter_status(asset_id, transport)
-            steps.append({"step": "recheck", "ok": True, "detail": st})
-        if not address:
-            raise PromConfigError("address_required", asset_id)
-        try:
-            reg = await self.register_node_target(
-                asset_id=asset_id, address=address, labels={"asset": asset_id, "name": f"{asset_id}-node"}, actor=actor
-            )
-            steps.append({"step": "register", "ok": True, "detail": reg})
-        except PromConfigError as e:
-            if e.code == "target_exists":
-                steps.append({"step": "register", "ok": True, "detail": {"skipped": "already_registered"}})
-            else:
-                raise
-        scrape = await self._verify_scrape(address, asset_id=asset_id, wait_sec=30.0)
-        # 无指标 → 不得报成功
-        if not scrape.get("has_metrics"):
-            return {
-                "ok": False,
-                "error": "no_metrics",
-                "asset_id": asset_id,
-                "address": address,
-                "status": st,
-                "steps": steps,
-                "scrape": scrape,
-                "hint": scrape.get("hint") or "已写入监控配置，但未采到指标，不能算成功。",
-            }
-        return {
-            "ok": True,
-            "asset_id": asset_id,
-            "address": address,
-            "status": st,
-            "steps": steps,
-            "scrape": scrape,
-            "hint": "已注册且指标正常。",
-        }
-
-    async def _verify_scrape(
-        self, address: str, *, asset_id: str = "", wait_sec: float = 30.0
-    ) -> dict[str, Any]:
-        """Wait for the first real scrape, which may start after target registration."""
-        deadline = time.monotonic() + min(60.0, max(0.0, wait_sec))
-        while True:
-            result = await self._scrape_snapshot(address, asset_id=asset_id)
-            if result.get("has_metrics") or not self.prom:
-                return result
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return result
-            await asyncio.sleep(min(2.0, remaining))
-
-    async def _scrape_snapshot(
-        self, address: str, *, asset_id: str = ""
-    ) -> dict[str, Any]:
-        """关联验证：配置目标 → 实时抓取 → 是否真的有指标。"""
-        out: dict[str, Any] = {
-            "address": address,
-            "found_target": False,
-            "health": "unknown",
-            "error": "",
-            "has_metrics": False,
-            "samples": 0,
-            "hint": "",
-        }
-        if not self.prom:
-            out["hint"] = "未接 Prometheus API，无法验证抓取"
-            return out
-        target = None
-        try:
-            for t in await self.prom.targets():
-                url = t.get("scrapeUrl") or ""
-                labels = t.get("labels") or {}
-                inst = labels.get("instance") or ""
-                if address and (address in url or inst == address):
-                    target = t
-                    break
-        except Exception as e:
-            out["error"] = str(e)[:160]
-            out["hint"] = "无法查询 Prometheus targets"
-            return out
-        if not target:
-            out["hint"] = "目标未出现在 Prometheus 抓取列表，请检查配置是否已热重载"
-            return out
-        out["found_target"] = True
-        out["health"] = target.get("health") or "unknown"
-        out["error"] = (target.get("lastError") or "")[:240]
-        # 是否有指标：up 或 node_uname_info
-        try:
-            inst = (target.get("labels") or {}).get("instance") or address
-            q = f'up{{instance="{inst}"}}'
-            data = await self.prom.query(q)
-            samples = data.get("result") or []
-            out["samples"] = len(samples)
-            val = None
-            if samples:
-                val = samples[0].get("value")
-            if val == 1 or (isinstance(val, (int, float)) and val == 1):
-                out["has_metrics"] = True
-            elif samples and val == 0:
-                out["has_metrics"] = False
-        except Exception as e:
-            out["error"] = (out["error"] + " " + str(e)[:100]).strip()
-        if out["has_metrics"]:
-            out["hint"] = ""
-        elif out["health"] == "up":
-            out["hint"] = "抓取显示 up 但未查到 up 指标，请稍后再试"
-        else:
-            err = (out["error"] or "").lower()
-            if "timeout" in err or "deadline" in err or "refused" in err or "no route" in err:
-                out["hint"] = (
-                    "网络不通或被拦截：请检查防火墙/云安全组是否放行 "
-                    "Prometheus → 该主机:9100，以及 node_exporter 是否监听 0.0.0.0/内网 IP"
-                )
-            elif "context" in err and "canceled" in err:
-                out["hint"] = "抓取超时：检查主机负载或安全设备拦截"
-            else:
-                out["hint"] = "抓取失败：确认 node_exporter 已启动且 9100 可达"
-        return out
-
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -2816,138 +1968,33 @@ def _clean_labels(labels: dict) -> dict[str, str]:
     return out
 
 
-def _node_exporter_unit(listen_address: str, bin_path: str = "/usr/local/bin/node_exporter") -> str:
-    """固定 systemd unit；默认不暴露公网。"""
-    bin_path = bin_path if bin_path.startswith("/") else "/usr/local/bin/node_exporter"
-    return f"""[Unit]
-Description=Node Exporter (managed by Ayana)
-After=network.target
-
-[Service]
-Type=simple
-User=node_exporter
-ExecStart={bin_path} --web.listen-address={listen_address}
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
-ProtectSystem=full
-ProtectHome=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-
-def _node_exporter_write_tokens(unit: str) -> list[str]:
-    # Only this fixed service path can be written by the exporter installer.
-    encoded = base64.b64encode(unit.encode("utf-8")).decode("ascii")
-    script = (
-        "import base64,os\n"
-        "p='/etc/systemd/system/node_exporter.service'\n"
-        "t=p+'.tmp'\n"
-        f"with open(t,'wb') as f: f.write(base64.b64decode({encoded!r}))\n"
-        "os.replace(t,p)"
-    )
-    return ["python3", "-c", _python_exec_token(script)]
-
-
-class LocalExecTransport:
-    """本机执行（Ayana 与目标同机时）。命令 tokens 仍由调用方固定。"""
-
-    def __init__(self, timeout: float = 15.0):
-        self.timeout = timeout
-        self.calls: list[tuple[str, list[str]]] = []
-
-    async def _run(self, asset_id: str, tokens: list[str], timeout: float | None = None):
-        from .ntsafe import NTResult
-
-        self.calls.append((asset_id, list(tokens)))
-        if not tokens or not all(isinstance(t, str) and t and not any(c in t for c in "\n;|&$`") for t in tokens):
-            return NTResult(ok=False, output="unsafe_tokens", returncode=-1)
-        t = max(3.0, float(timeout or self.timeout))
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *tokens,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=t)
-        except FileNotFoundError:
-            return NTResult(ok=False, output="command_not_found", returncode=127)
-        except Exception as e:
-            return NTResult(ok=False, output=str(e)[:200], returncode=-1)
-        text = ((out_b or b"") if proc.returncode == 0 else ((err_b or b"") or (out_b or b""))).decode(
-            "utf-8", "replace"
-        )
-        return NTResult(ok=proc.returncode == 0, output=text, returncode=proc.returncode)
-
-    async def send_file(self, asset_id: str, local_path: str, remote_path: str, *, timeout: float = 60.0):
-        """本机复制（目标即 Ayana 主机）。"""
-        from .ntsafe import NTResult
-
-        try:
-            if not remote_path.startswith("/") or any(c in remote_path for c in " \t\n;|&$`"):
-                return NTResult(ok=False, output="bad_remote_path", returncode=2)
-            src = Path(local_path)
-            if not src.is_file():
-                return NTResult(ok=False, output="local_file_missing", returncode=2)
-            Path(remote_path).parent.mkdir(parents=True, exist_ok=True)
-            data = src.read_bytes()
-            tmp = remote_path + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, remote_path)
-            os.chmod(remote_path, 0o755)
-            return NTResult(ok=True, output="copied", returncode=0)
-        except Exception as e:
-            return NTResult(ok=False, output=str(e)[:200], returncode=-1)
-
-    async def probe(self, asset_id: str, tokens: list[str], timeout: float | None = None):
-        return await self._run(asset_id, tokens, timeout=timeout)
-
-    async def exec(self, asset_id: str, tokens: list[str], timeout: float | None = None):
-        return await self._run(asset_id, tokens, timeout=timeout)
-
-
 def build_prom_config_service(
     db: Database,
     cfg: dict[str, Any],
     *,
     prom: Any | None = None,
-    transport: Any | None = None,
 ) -> PromConfigService:
-    """按配置构建服务：优先 SSH 资产，否则本地目录。"""
+    """按配置构建服务：本地目录。"""
     pc = cfg.get("prometheus_config") or {}
     if not isinstance(pc, dict):
         pc = {}
-    ssh_asset = str(pc.get("ssh_asset_id") or cfg.get("prometheus_config_ssh_asset") or "")
-    remote_base = str(pc.get("remote_base") or cfg.get("prometheus_config_ssh_path") or "/etc/prometheus")
     local_dir = str(pc.get("local_dir") or cfg.get("prometheus_config_dir") or "prometheus")
-    if ssh_asset and transport is not None:
-        fs: ConfigFS = SSHConfigFS(ssh_asset, transport, remote_base)
-    else:
-        base = Path(cfg.get("base_dir") or ".")
-        path = Path(local_dir)
-        if not path.is_absolute():
-            # 优先写数据目录（服务用户可写）；/etc 配置目录通常只读
-            db_path = Path(str(cfg.get("db_path") or "")).expanduser()
-            if db_path.name:
-                path = db_path.parent / local_dir
-            else:
-                path = base / local_dir
-        fs = LocalConfigFS(path)
-    svc = PromConfigService(
+    base = Path(cfg.get("base_dir") or ".")
+    path = Path(local_dir)
+    if not path.is_absolute():
+        # 优先写数据目录（服务用户可写）；/etc 配置目录通常只读
+        db_path = Path(str(cfg.get("db_path") or "")).expanduser()
+        if db_path.name:
+            path = db_path.parent / local_dir
+        else:
+            path = base / local_dir
+    fs: ConfigFS = LocalConfigFS(path)
+    return PromConfigService(
         db,
         fs,
         prom=prom,
-        transport=transport,
         promtool_bin=str(pc.get("promtool") or cfg.get("promtool_bin") or "promtool"),
         reload_url=str(pc.get("reload_url") or ""),
         config_path_prefix=str(pc.get("config_path_prefix") or "/etc/prometheus/"),
-        local_assets=list(pc.get("local_assets") or []),
         require_promtool=bool(pc.get("require_promtool", True)),
     )
-    data = Path(str(cfg.get("agent_runtime_home") or Path(str(cfg.get("db_path") or "/opt/ayana/data/ayana.db")).parent))
-    svc.package_dir = str(pc.get("package_dir") or data / "packages/node_exporter/node_exporter")
-    return svc

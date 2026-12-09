@@ -1,4 +1,4 @@
-"""统一消息入口、错误引导、Agent 查询、受控命令（不触网）。"""
+"""统一消息入口、错误引导、受控命令（不触网）。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from ayana.msgentry import (
     parse_entry,
     usage_hint_for_controlled,
 )
-from ayana.agent_query import parse_query, QueryIntent
 
 
 class TestParseEntry(unittest.TestCase):
@@ -152,33 +151,6 @@ class TestErrorGuidance(unittest.TestCase):
         self.assertIn("<command>", hint)
         for name in ("nerv", "kanata", "NERV"):
             self.assertNotIn(name, hint)
-
-
-class TestParseQuery(unittest.TestCase):
-    def test_host_metric(self):
-        intent = parse_query("查询 NERV 的 CPU", ["nerv", "kanata"])
-        self.assertEqual(intent.host, "nerV".replace("nerV", "nerv"))
-        self.assertEqual(intent.metric, "cpu")
-
-    def test_time_range(self):
-        intent = parse_query("最近 24 小时 KANATA 内存", ["nerv", "kanata"])
-        self.assertEqual(intent.range_key, "24h")
-        self.assertEqual(intent.metric, "memory")
-
-    def test_swap(self):
-        intent = parse_query("KANATA swap 状态", ["nerv", "kanata"])
-        self.assertEqual(intent.metric, "swap")
-        self.assertTrue(intent.want_status)
-
-    def test_compare(self):
-        intent = parse_query("对比 NERV 和 KANATA 的 CPU", ["nerv", "kanata"])
-        self.assertIn("nerv", intent.compare_hosts)
-        self.assertIn("kanata", intent.compare_hosts)
-
-    def test_unknown_host_not_listed(self):
-        """未在 known_hosts 中的主机不被识别。"""
-        intent = parse_query("查询 UNKNOWN 状态", ["nerv", "kanata"])
-        self.assertEqual(intent.host, "")
 
 
 if __name__ == "__main__":

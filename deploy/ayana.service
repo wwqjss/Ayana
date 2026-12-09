@@ -1,9 +1,9 @@
-# Rendered by the unified installer; restarting Web does not restart native tasks.
+# Rendered by the unified installer.
 
 [Unit]
-Description=Ayana ops agent (non-root)
-After=network-online.target ayana-agent-runtime.service
-Wants=network-online.target ayana-agent-runtime.service
+Description=Ayana monitoring console (non-root)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -23,7 +23,6 @@ Environment=XDG_DATA_HOME=@AYANA_DATA@/.local/share
 Environment=XDG_STATE_HOME=@AYANA_DATA@/.local/state
 Environment=XDG_CACHE_HOME=@AYANA_DATA@/.cache
 Environment=LANG=C.UTF-8
-UnsetEnvironment=MIMOCODE_HOME
 # Environment=AYANA_* 可覆盖非秘密项
 
 NoNewPrivileges=true
@@ -32,7 +31,7 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=@AYANA_DATA@
 # Local Prometheus config management: add the configured local_dir to
-# ReadWritePaths in BOTH this unit and ayana-agent-runtime.service via drop-ins.
+# ReadWritePaths in this unit via drop-ins.
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true

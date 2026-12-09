@@ -1,9 +1,9 @@
 [project]
 name = "ayana"
-version = "0.9.1"
-description = "Ayana — native agent operations, monitoring and evidence-backed recovery"
+version = "0.10.7"
+description = "Ayana — monitoring, alerting and evidence-backed recovery notification console"
 requires-python = ">=3.11"
-dependencies = ["aiohttp>=3.9", "cryptography>=42", "paramiko>=3.4"]
+dependencies = ["aiohttp>=3.9", "cryptography>=42"]
 
 [project.scripts]
 ayana = "ayana.main:cli"

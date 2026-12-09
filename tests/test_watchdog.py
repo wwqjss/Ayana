@@ -7,7 +7,6 @@ import unittest
 from test_recovery_evidence import close_env, make_env
 
 from ayana.db import now
-from ayana.incidents import IncidentService
 from ayana.watchdog import BACKOFF_FACTOR, FRUITLESS_LIMIT, Watchdog
 
 
@@ -22,7 +21,7 @@ class RecordingNotifier:
 
 class WatchdogTests(unittest.TestCase):
     def setUp(self):
-        self.tmp, self.db, self.incidents, self.prom, self.loop = make_env("none")
+        self.tmp, self.db, self.incidents, self.prom = make_env("none")
         self.addCleanup(close_env, self.tmp, self.db)
         self.notifier = RecordingNotifier()
         self.wd = Watchdog(self.db, self.incidents, notifier=self.notifier)
@@ -85,16 +84,14 @@ class WatchdogTests(unittest.TestCase):
 
     def test_interval_configurable(self):
         self.db.execute(
-            "INSERT INTO agent_settings(key,value,updated_at,updated_by)"
-            " VALUES('watchdog_interval_sec','7200',?,'test')",
-            (now(),),
+            "INSERT INTO meta(key,value) VALUES('watchdog_interval_sec','7200')"
         )
         self.assertEqual(self.wd.interval_sec(), 7200.0)
         t0 = now()
         self.assertEqual(self.wd.sweep(now_ts=t0 + 3700), [])  # 7200 未到
         self.assertEqual(self.wd.sweep(now_ts=t0 + 7300), ["inc1"])
         # 越界值被夹紧
-        self.db.execute("UPDATE agent_settings SET value='10' WHERE key='watchdog_interval_sec'")
+        self.db.execute("UPDATE meta SET value='10' WHERE key='watchdog_interval_sec'")
         self.assertEqual(self.wd.interval_sec(), 300.0)
 
 

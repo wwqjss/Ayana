@@ -60,6 +60,44 @@ class SystemHealthRatioTest(unittest.TestCase):
         self.assertEqual(h["label"], "100%")
         self.assertEqual(h["color"], "ok")
 
+    def test_host_basic_resources_enter_the_score(self):
+        h = system_health_ratio(host_items=[{"state": "ok"}] * 7)
+        self.assertEqual(h["healthy"], 7)
+        self.assertEqual(h["total"], 7)
+        self.assertEqual(h["label"], "100%")
+        metrics = next(s for s in h["sources"] if s["key"] == "metrics")
+        self.assertEqual((metrics["healthy"], metrics["total"]), (7, 7))
+        self.assertEqual(sum(s["healthy"] for s in h["sources"]), h["healthy"])
+        self.assertEqual(sum(s["total"] for s in h["sources"]), h["total"])
+
+    def test_host_warn_bad_partial_and_collect_error_count_but_not_healthy(self):
+        h = system_health_ratio(host_items=[
+            {"state": "ok"}, {"state": "warn"}, {"state": "bad"},
+            {"state": "partial_no_data"}, {"state": "collect_error"},
+        ])
+        self.assertEqual(h["healthy"], 1)
+        self.assertEqual(h["total"], 5)
+
+    def test_unobserved_hosts_stay_out_of_the_denominator(self):
+        h = system_health_ratio(host_items=[
+            {"state": "ok"}, {"state": "no_data"}, {"state": "not_configured"}, {"state": "not_enabled"},
+        ])
+        self.assertEqual(h["healthy"], 1)
+        self.assertEqual(h["total"], 1)
+        self.assertEqual(h["ratio"], 100.0)
+
+    def test_hosts_mix_with_monitor_items_and_alerts(self):
+        h = system_health_ratio(
+            metric_items=[{"state": "healthy"}, {"state": "unhealthy"}],
+            host_items=[{"state": "ok"}, {"state": "bad"}, {"state": "no_data"}],
+            alert_items=[{"state": "unhealthy"}],
+        )
+        # metrics 2/4（探测 1/2 + 主机 1/2）+ alerts 0/1
+        self.assertEqual(h["healthy"], 2)
+        self.assertEqual(h["total"], 5)
+        self.assertEqual(sum(s["healthy"] for s in h["sources"]), h["healthy"])
+        self.assertEqual(sum(s["total"] for s in h["sources"]), h["total"])
+
 
 if __name__ == "__main__":
     unittest.main()

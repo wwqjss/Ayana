@@ -416,8 +416,12 @@ def host_health(
 # ── 系统健康度（驾驶舱唯一分数）────────────────────────────────
 # 公式：健康监控项 ÷ 总监控项 × 100%
 # MAGI 三行只是分项拆解（分子/母项按来源摊开），不是三套独立评分。
+# 「主机状态采集」= 主机基础资源 + 主机层指标项；业务检查项（探测/required/MySQL）归「业务检查」。
 # 采集失败 / 状态未知 → 计入总数但不计入健康；某来源总数为 0 → 显示 —。
 # 已恢复未关闭的历史事件不进入统计（只认当前 firing）。
+
+# 主机指标层中「已观测」的状态（进健康度分母）；其余（未观测/未接入）视为中性
+HOST_OBSERVED_STATES = ("ok", "warn", "bad", "partial_no_data", "collect_error")
 
 def _ratio_color(ratio: float | None) -> str:
     if ratio is None:
@@ -436,14 +440,21 @@ def system_health_ratio(
     metric_items: list[dict[str, Any]] | None = None,
     check_items: list[dict[str, Any]] | None = None,
     alert_items: list[dict[str, Any]] | None = None,
+    host_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """汇总驾驶舱「系统健康度」。
 
     metric_items: [{"state": "healthy|unhealthy|stale|unknown|collect_error"}]
-                  通常来自 REQUIRED_CHECKS / 探测项
-    check_items:  [{"state": "ok|bad|unknown|..."}] 业务检查 last_state
+                  主机采集层指标项，与 host_items 同归「主机状态采集」
+    check_items:  [{"state": "ok|bad|unknown|..."}] 业务检查项（探测 / required / MySQL）
     alert_items:  当前 status=firing 的告警条目；有则全部不健康
                   （已恢复未关闭历史事件不应传入）
+    host_items:   [{"state": "ok|warn|bad|partial_no_data|collect_error|..."}]
+                  主机基础资源（monitor 指标层，不含业务项/告警，避免重复计数），
+                  与 metric_items 同归「主机状态采集」一行。仅观测中的主机进入统计：
+                  ok 计健康；warn/bad/partial_no_data/collect_error 计入总数但不
+                  计入健康；no_data / not_configured（尚未观测、监控未接入）与
+                  资源页一致视为中性，不进分母。
     """
 
     def _bucket(items: list[dict[str, Any]] | None, key: str, label: str, code: str) -> dict[str, Any]:
@@ -472,8 +483,14 @@ def system_health_ratio(
             "state": state,
         }
 
+    # 主机基础资源并入「主机状态采集」：仅观测中的主机进分母（与总览「需要关注」取坏口径一致）
+    host_rows = [
+        r for r in (host_items or [])
+        if (r.get("state") or "").lower() in HOST_OBSERVED_STATES
+    ]
+
     sources = [
-        _bucket(metric_items, "metrics", "指标采集", "MELCHIOR-1"),
+        _bucket(list(metric_items or []) + host_rows, "metrics", "主机状态采集", "MELCHIOR-1"),
         _bucket(check_items, "checks", "业务检查", "BALTHASAR-2"),
         _bucket(alert_items, "alerts", "告警状态", "CASPER-3"),
     ]

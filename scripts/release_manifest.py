@@ -3,14 +3,13 @@ from pathlib import Path
 
 PUBLIC_FILES = (
     'README.md', 'LICENSE', 'CHANGELOG.md', 'pyproject.toml', 'config.example.json',
-    'docs/README.md', 'docs/INSTALL.md', 'docs/CONFIGURATION.md', 'docs/OPERATIONS.md',
-    'docs/TESTING.md', 'docs/mcp-operations.md', 'docs/WORKSPACE.md',
+    'docs/README.md', 'docs/INSTALL.md', 'docs/CONFIGURATION.md', 'docs/NODE_EXPORTER.md',
+    'docs/OPERATIONS.md', 'docs/TESTING.md',
     'deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/ayana-setup.sh',
-    'deploy/installation.py', 'deploy/layout_migration.py', 'deploy/ayana.service', 'deploy/ayana-agent-runtime.service',
-    'scripts/gen-secrets.py', 'scripts/export_retired_tables.py',
-    'scripts/mcp_stdio_launcher.py', 'scripts/fnbk_collector.py',
-    'scripts/migrate_monitor_config.py', 'scripts/build_release.py', 'scripts/release_manifest.py',
-    'knowledge/ayana-port-bind-failed.md', 'knowledge/service-probe-example.md',
+    'deploy/installation.py', 'deploy/ayana.service',
+    'scripts/gen-secrets.py',
+    'scripts/fnbk_collector.py',
+    'scripts/build_release.py', 'scripts/release_manifest.py',
 )
 STATIC_SUFFIXES = {'.html', '.js', '.cjs', '.css', '.svg', '.png', '.ico', '.jpg', '.jpeg',
                    '.webp', '.gif', '.woff', '.woff2', '.ttf', '.map', '.json'}

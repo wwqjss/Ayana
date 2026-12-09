@@ -281,10 +281,7 @@ printf '%s %s\n' "${0##*/}" "$*" >> "$BOOTSTRAP_TEST_PACKAGE_LOG"
 if [[ "$*" == *install* ]]; then
   touch "$BOOTSTRAP_TEST_BIN/dependencies-ready"
   for package in "$@"; do
-    case "$package" in
-      openssh-client|openssh-clients) touch "$BOOTSTRAP_TEST_BIN/ready-ssh" "$BOOTSTRAP_TEST_BIN/ready-ssh-keyscan" ;;
-      *) touch "$BOOTSTRAP_TEST_BIN/ready-$package" ;;
-    esac
+    touch "$BOOTSTRAP_TEST_BIN/ready-$package"
   done
 fi
 ''')
@@ -583,11 +580,11 @@ exec "$BOOTSTRAP_TEST_REAL_PYTHON" "$@"
                 (self.bin / "dependencies-ready").unlink(missing_ok=True)
                 for marker in self.bin.glob("ready-*"):
                     marker.unlink()
-                env = self.automatic_system(manager=manager, missing="ssh ssh-keyscan tmux")
+                env = self.automatic_system(manager=manager, missing="tar")
                 result = self.run_bootstrap(*self.system_args("--mimo-bin", "/existing/mimo"), extra_env=env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(manager + " install -y", self.package_log.read_text())
-                self.assertIn("openssh-clients", self.package_log.read_text())
+                self.assertIn("tar", self.package_log.read_text())
                 self.assertFalse(self.mimo_log.exists())
 
     def test_explicit_mimo_is_forwarded_without_third_party_installation(self):

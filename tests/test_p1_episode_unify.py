@@ -306,232 +306,30 @@ class TestHasBlockingObligations(unittest.TestCase):
         self._add_episode(status="resolved")
         self.assertFalse(self.inc.has_blocking_obligations("inc1"))
 
-    def test_unknown_action_blocks(self):
-        self._add_action(state="unknown")
-        self.assertTrue(self.inc.has_blocking_obligations("inc1"))
 
-    def test_dispatched_action_blocks(self):
-        self._add_action(state="dispatched")
-        self.assertTrue(self.inc.has_blocking_obligations("inc1"))
 
-    def test_success_with_pending_verification_blocks(self):
-        self._add_action(state="success")
-        self._add_verification(status="pending")
-        self.assertTrue(self.inc.has_blocking_obligations("inc1"))
 
-    def test_success_with_passed_verification_does_not_block(self):
-        self._add_action(state="success")
-        self._add_verification(status="passed")
-        self.assertFalse(self.inc.has_blocking_obligations("inc1"))
 
-    def test_pending_verification_blocks(self):
-        self._add_action(state="success")
-        self._add_verification(status="pending")
-        self.assertTrue(self.inc.has_blocking_obligations("inc1"))
 
     def test_need_human_blocks(self):
         self.db.execute("UPDATE incidents SET need_human=1 WHERE id='inc1'")
         self.assertTrue(self.inc.has_blocking_obligations("inc1"))
 
-    def test_proposed_blocks_only_with_include_proposed(self):
-        self._add_action(state="proposed")
-        self.assertFalse(self.inc.has_blocking_obligations("inc1"))
-        self.assertTrue(self.inc.has_blocking_obligations("inc1", include_proposed=True))
 
-    def test_approved_blocks_only_with_include_proposed(self):
-        self._add_action(state="approved")
-        self.assertFalse(self.inc.has_blocking_obligations("inc1"))
-        self.assertTrue(self.inc.has_blocking_obligations("inc1", include_proposed=True))
 
-    def test_failure_action_does_not_block(self):
-        self._add_action(state="failure")
-        self.assertFalse(self.inc.has_blocking_obligations("inc1"))
 
     def test_empty_inc_id_returns_false(self):
         self.assertFalse(self.inc.has_blocking_obligations(""))
 
 
-class TestObjectActionsLocked(unittest.TestCase):
-    def setUp(self):
-        self.tmp, self.db = make_db()
-        self.addCleanup(close, self.tmp, self.db)
-        self.inc = IncidentService(self.db)
-
-    def _add_action(self, act_id="act1", state="dispatched", asset="host1", obj="obj1"):
-        self.db.execute(
-            "INSERT INTO actions(id, incident_id, asset_id, object_id, capability,"
-            " state, mode, created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (act_id, "inc1", asset, obj, "service.restart", state, "manual", now()),
-        )
-
-    def test_locked_when_dispatched(self):
-        self._add_action(state="dispatched")
-        self.assertTrue(self.inc.object_actions_locked("host1", "obj1"))
-
-    def test_not_locked_when_success(self):
-        self._add_action(state="success")
-        self.assertFalse(self.inc.object_actions_locked("host1", "obj1"))
-
-    def test_exclude_self(self):
-        self._add_action(act_id="act1", state="dispatched")
-        self.assertFalse(self.inc.object_actions_locked("host1", "obj1", exclude="act1"))
-
-    def test_different_object_not_locked(self):
-        self._add_action(state="dispatched", obj="other")
-        self.assertFalse(self.inc.object_actions_locked("host1", "obj1"))
 
 
 # ---------------------------------------------------------------------------
 # P1-2: on_episode_resolved 恢复防抖
 # ---------------------------------------------------------------------------
 
-class TestRecoveryDebounce(unittest.TestCase):
-    def setUp(self):
-        self.tmp, self.db = make_db()
-        self.addCleanup(close, self.tmp, self.db)
-        self.inc = IncidentService(self.db)
-        self.inc.prom = RecoveryProm()
-        self.db.execute(
-            "INSERT INTO incidents(id, title, asset_id, object_id, status, stage,"
-            " need_human, generation, created_at, updated_at)"
-            " VALUES('inc1','t','host1','obj1','open','pending',0,1,?,?)",
-            (now(), now()),
-        )
-        self.db.execute(
-            "INSERT INTO alert_episodes(id, source_id, fingerprint, starts_at_norm,"
-            " alertname, status, asset_id, object_id, incident_id, first_seen, last_seen,"
-            " receive_count,problem_family) VALUES('ep1','am','fp1','s1','TargetDown','resolved',"
-            " 'host1','obj1','inc1',?,?,1,'availability')",
-            (now(), now()),
-        )
-
-    def test_resolved_with_no_obligations_recovers(self):
-        # 告警恢复须有当前目标的新鲜契约证据，passed 状态本身不足以证明恢复。
-        self.db.execute(
-            "INSERT INTO actions(id, incident_id, asset_id, object_id, capability,"
-            " state, mode, created_at) VALUES('act1','inc1','host1','obj1',"
-            " 'service.restart','success','manual',?)",
-            (now(),),
-        )
-        self.db.execute(
-            "INSERT INTO verifications(id, action_id, incident_id, status, started_at)"
-            " VALUES('ver1','act1','inc1','passed',?)",
-            (now(),),
-        )
-        self.inc.on_episode_resolved("ep1")
-        row = self.db.query_one("SELECT status, outcome FROM incidents WHERE id='inc1'")
-        self.assertEqual(row["status"], "resolved")
-        self.assertEqual(row["outcome"], "recovered")
-
-    def test_resolved_with_unknown_action_still_recovers(self):
-        # 目标已恢复即闭环，不被 unknown action 卡住
-        self.db.execute(
-            "INSERT INTO actions(id, incident_id, asset_id, object_id, capability,"
-            " state, mode, created_at) VALUES('act1','inc1','host1','obj1',"
-            " 'service.restart','unknown','manual',?)",
-            (now(),),
-        )
-        self.inc.on_episode_resolved("ep1")
-        row = self.db.query_one(
-            "SELECT status, outcome, close_reason, resolution_basis FROM incidents WHERE id='inc1'"
-        )
-        self.assertEqual(row["status"], "resolved")
-        self.assertEqual(row["outcome"], "recovered")
-        self.assertEqual(row["close_reason"], "目标已恢复")
-        self.assertEqual(row["resolution_basis"], "target_recovered")
-
-    def test_resolved_with_pending_verification_still_recovers(self):
-        self.db.execute(
-            "INSERT INTO actions(id, incident_id, asset_id, object_id, capability,"
-            " state, mode, created_at) VALUES('act1','inc1','host1','obj1',"
-            " 'service.restart','success','manual',?)",
-            (now(),),
-        )
-        self.db.execute(
-            "INSERT INTO verifications(id, action_id, incident_id, status, started_at)"
-            " VALUES('ver1','act1','inc1','pending',?)",
-            (now(),),
-        )
-        self.inc.on_episode_resolved("ep1")
-        row = self.db.query_one("SELECT status, outcome, close_reason FROM incidents WHERE id='inc1'")
-        self.assertEqual(row["status"], "resolved")
-        self.assertEqual(row["outcome"], "recovered")
-        self.assertEqual(row["close_reason"], "目标已恢复")
-
-    def test_resolved_with_need_human_still_recovers(self):
-        self.db.execute("UPDATE incidents SET need_human=1 WHERE id='inc1'")
-        self.inc.on_episode_resolved("ep1")
-        row = self.db.query_one(
-            "SELECT status, outcome, need_human, close_reason FROM incidents WHERE id='inc1'"
-        )
-        self.assertEqual(row["status"], "resolved")
-        self.assertEqual(row["outcome"], "recovered")
-        self.assertEqual(row["need_human"], 0)
-        self.assertEqual(row["close_reason"], "目标已恢复")
-
-    def test_other_firing_episode_blocks_recover(self):
-        self.db.execute(
-            "INSERT INTO alert_episodes(id, source_id, fingerprint, starts_at_norm,"
-            " alertname, status, asset_id, object_id, incident_id, first_seen, last_seen,"
-            " receive_count) VALUES('ep2','am','fp2','s2','OtherAlert','firing',"
-            " 'host1','obj1','inc1',?,?,1)",
-            (now(), now()),
-        )
-        self.inc.on_episode_resolved("ep1")
-        row = self.db.query_one("SELECT status FROM incidents WHERE id='inc1'")
-        self.assertEqual(row["status"], "open")
-
-    def test_recover_not_duplicated(self):
-        self.inc.on_episode_resolved("ep1")
-        self.inc.on_episode_resolved("ep1")
-        self.inc.on_episode_resolved("ep1")
-        n = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM events WHERE incident_id='inc1'"
-            " AND type='incident_resolved'"
-        )
-        self.assertEqual(n["n"], 1)
 
 
-class TestExtRecoverySemantics(unittest.TestCase):
-    """exttx include_proposed=True 语义回归。"""
-
-    def setUp(self):
-        self.tmp, self.db = make_db()
-        self.addCleanup(close, self.tmp, self.db)
-        self.inc = IncidentService(self.db)
-        self.db.execute(
-            "INSERT INTO incidents(id, title, asset_id, object_id, status, stage,"
-            " need_human, generation, created_at, updated_at)"
-            " VALUES('inc1','t','host1','obj1','open','pending',0,1,?,?)",
-            (now(), now()),
-        )
-
-    def _add_action(self, state):
-        self.db.execute(
-            "INSERT INTO actions(id, incident_id, asset_id, object_id, capability,"
-            " state, mode, created_at) VALUES(?, 'inc1','host1','obj1',"
-            " 'service.restart', ?, 'manual', ?)",
-            (new_id("act"), state, now()),
-        )
-
-    def test_proposed_blocks_ext_recovery(self):
-        self._add_action("proposed")
-        self.assertTrue(
-            self.inc.has_blocking_obligations("inc1", include_proposed=True)
-        )
-
-    def test_approved_blocks_ext_recovery(self):
-        self._add_action("approved")
-        self.assertTrue(
-            self.inc.has_blocking_obligations("inc1", include_proposed=True)
-        )
-
-    def test_dispatched_blocks_both(self):
-        self._add_action("dispatched")
-        self.assertTrue(self.inc.has_blocking_obligations("inc1"))
-        self.assertTrue(
-            self.inc.has_blocking_obligations("inc1", include_proposed=True)
-        )
 
 
 if __name__ == "__main__":

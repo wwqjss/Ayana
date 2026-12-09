@@ -1,4 +1,4 @@
-﻿"""Legacy policy views are retired; the console decides by account role only."""
+"""Legacy policy views are retired; the console decides by account role only."""
 from __future__ import annotations
 
 import tempfile
@@ -51,15 +51,15 @@ class TestTruthfulPolicyViews(unittest.TestCase):
     def test_view_never_displays_more_than_the_decision(self):
         """Display (decision dict) matches authority: reads automatic, writes approval."""
         read = self.policy.check(subject_type="web_user", subject_id="admin",
-            capability="service.logs", asset_id="a", object_id="o")
+            capability="monitor.read", asset_id="a", object_id="o")
         self.assertEqual(read["decision"], "automatic")
         self.assertFalse(read["require_approval"])
         write = self.policy.check(subject_type="web_user", subject_id="admin",
-            capability="service.restart", asset_id="a", object_id="o")
+            capability="promconfig.write", asset_id="a", object_id="o")
         self.assertEqual(write["decision"], "approval_required")
         self.assertTrue(write["require_approval"])
         self.assertEqual(self.policy.effective_decision(
-            subject_type="web_user", subject_id="admin", capability="service.restart",
+            subject_type="web_user", subject_id="admin", capability="promconfig.write",
             asset_id="a", object_id="o")["decision"], write["decision"])
 
 

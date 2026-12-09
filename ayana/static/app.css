@@ -235,11 +235,16 @@ main.workspace { padding: 20px 24px 40px; flex: 1; overflow-x: hidden; width: 10
   padding: 14px 12px; display: flex; flex-direction: column; align-items: center; gap: 8px;
   font-family: var(--font-mono); font-size: 12px; letter-spacing: .08em; color: var(--ink2);
 }
-.ov-magi-cell .ov-magi-icon { width: 18px; height: 18px; display: grid; place-items: center; }
-.ov-magi-cell.ok .ov-magi-icon { color: var(--ok); }
-.ov-magi-cell.warn .ov-magi-icon { color: var(--warn); }
-.ov-magi-cell.bad .ov-magi-icon { color: var(--bad); }
-.ov-magi-cell.dim .ov-magi-icon { color: var(--unknown); }
+.ov-magi-cell .ov-magi-title { letter-spacing: .02em; white-space: nowrap; }
+.ov-magi-cell .ov-magi-value {
+  display: flex; align-items: baseline; gap: 8px;
+  font-family: var(--font-num); font-size: 17px; font-weight: 650;
+  letter-spacing: -.01em; font-variant-numeric: tabular-nums;
+}
+.ov-magi-cell.ok .ov-magi-value { color: var(--ok); }
+.ov-magi-cell.warn .ov-magi-value { color: var(--warn); }
+.ov-magi-cell.bad .ov-magi-value { color: var(--bad); }
+.ov-magi-cell.dim .ov-magi-value { color: var(--unknown); }
 
 /* 侧栏折叠：仅图标（展开按钮常驻，可拉回） */
 .sidebar.collapsed { width: 56px; }
