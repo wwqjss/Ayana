@@ -1,4 +1,4 @@
-"""恢复语义：告警全部 resolved（AM 明确恢复）即 recovered；人工关闭 ≠ recovered。"""
+"""恢复语义：告警全部 resolved（AM 明确恢复或拉取兜底）即 recovered；人工关闭 ≠ recovered。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ayana.alertmanager import AlertIngest
 from ayana.db import Database, now
 from ayana.incidents import IncidentService
 
@@ -147,6 +148,85 @@ class RecoveryFlowTests(unittest.TestCase):
         self.inc.on_episode_resolved("ep_old")
         inc = self._incident()
         self.assertEqual(inc["status"], "open")
+
+
+class AbsenceResolveTests(unittest.TestCase):
+    """拉取模式兜底：AM 健康且持续缺席 → 判定恢复（与 webhook resolved 同语义）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(str(Path(self.tmp.name) / "t.db"))
+        self.inc = IncidentService(self.db)
+        self.ingest = AlertIngest(self.db, incidents=self.inc, notifier=None)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.db.close)
+
+    @staticmethod
+    def _alert():
+        return {
+            "status": "active",
+            "labels": {"alertname": "NodeDown", "asset": "gw",
+                       "instance": "192.168.3.51:9100"},
+            "annotations": {},
+            "startsAt": "2026-12-08T09:15:10Z",
+        }
+
+    def _episode(self):
+        return self.db.query_one("SELECT * FROM alert_episodes")
+
+    def _incident(self):
+        return self.db.query_one("SELECT * FROM incidents")
+
+    def test_absence_past_grace_resolves_and_recovers(self):
+        self.ingest.reconcile([self._alert()], source_ok=True)
+        ep = self._episode()
+        self.assertEqual(ep["status"], "firing")
+        # 模拟 AM 已 5 分钟没再报告它
+        self.db.execute("UPDATE alert_episodes SET last_seen=? WHERE id=?",
+                        (now() - 300, ep["id"]))
+        res = self.ingest.reconcile([], source_ok=True)
+        self.assertEqual(res["resolved_by_absence"], 1)
+        self.assertEqual((self._episode()["status"], self._episode()["source_state"]),
+                         ("resolved", "resolved"))
+        inc = self._incident()
+        self.assertEqual((inc["status"], inc["outcome"]), ("resolved", "recovered"))
+        ev = self.db.query_one(
+            "SELECT * FROM events WHERE type='alert_resolved' AND episode_id=?", (ep["id"],))
+        self.assertIsNotNone(ev)
+        self.assertIn("reconcile_absence", ev["payload_json"])
+
+    def test_absence_within_grace_stays_open(self):
+        self.ingest.reconcile([self._alert()], source_ok=True)
+        res = self.ingest.reconcile([], source_ok=True)
+        self.assertEqual(res["not_seen"], 1)
+        self.assertEqual(res["resolved_by_absence"], 0)
+        self.assertEqual((self._episode()["status"], self._episode()["source_state"]),
+                         ("firing", "not_seen"))
+        self.assertEqual(self._incident()["status"], "open")
+
+    def test_unavailable_source_never_resolves(self):
+        self.ingest.reconcile([self._alert()], source_ok=True)
+        self.db.execute("UPDATE alert_episodes SET last_seen=?", (now() - 300,))
+        self.ingest.reconcile([], source_ok=False)
+        self.assertEqual(self._episode()["status"], "firing")
+
+    def test_seen_non_firing_state_resolves(self):
+        self.ingest.reconcile([self._alert()], source_ok=True)
+        resolved = dict(self._alert())
+        resolved["status"] = {"state": "resolved"}
+        self.ingest.reconcile([resolved], source_ok=True)
+        self.assertEqual(self._episode()["status"], "resolved")
+        inc = self._incident()
+        self.assertEqual((inc["status"], inc["outcome"]), ("resolved", "recovered"))
+
+    def test_quarantine_not_auto_resolved(self):
+        self.ingest.reconcile([self._alert()], source_ok=True)
+        self.db.execute(
+            "UPDATE alert_episodes SET last_seen=?, source_state='quarantine' WHERE id=?",
+            (now() - 300, self._episode()["id"]))
+        res = self.ingest.reconcile([], source_ok=True)
+        self.assertEqual(res["resolved_by_absence"], 0)
+        self.assertEqual(self._episode()["status"], "firing")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,10 @@ log = logging.getLogger("ayana.alertmanager")
 
 MAX_ALERTS_PER_HOOK = 200
 
+# 拉取模式恢复兜底：AM 健康且告警连续缺席超过该秒数 → 判定 resolved。
+# webhook resolved 是主路径；本兜底防止恢复通知丢失时事件永远卡在 not_seen。
+ABSENCE_RESOLVE_SEC = 180.0
+
 # alertname → problem family（确定性、可解释；不绑定特定环境业务名）
 PROBLEM_FAMILY = {
     "targetdown": "availability",
@@ -568,14 +572,17 @@ class AlertIngest:
     def reconcile(self, alerts: list[dict], *, source_ok: bool = True) -> dict[str, Any]:
         """对账：区分「上游当前说什么」与「本次未看到」。
 
-        - AM 当前存在 → 更新 episode / source observation
-        - AM 本次未看到 → source_state=not_seen，不 recovered
-        - source 失败 → source_health=unavailable，不制造 resolved
+        - AM 当前存在且仍 firing → 更新 episode / source observation
+        - AM 显式非 firing → episode 判定 resolved（与 webhook resolved 同语义）
+        - AM 本次未看到 → 先记 not_seen；AM 健康且连续缺席 ≥ ABSENCE_RESOLVE_SEC
+          后判定 resolved（拉取模式的恢复兜底）
+        - source 失败 → source_health=unavailable，绝不制造 resolved
         """
         seen = 0
         imported = 0
         updated = 0
         not_seen = 0
+        resolved_by_absence = 0
         t = now()
         seen_fps: set[str] = set()
         sync_ids: list[str] = []
@@ -635,7 +642,6 @@ class AlertIngest:
                     updated += 1
                     silenced = 1 if status_obj.get("silencedBy") else int(row_d.get("silenced") or 0)
                     inhibited = 1 if status_obj.get("inhibitedBy") else int(row_d.get("inhibited") or 0)
-                    # 只更新 source observation；不因对账直接改 status=resolved
                     conn.execute(
                         "UPDATE alert_episodes SET last_seen=?, last_reconciled_at=?,"
                         " source_state=?, source_health=?, silenced=?, inhibited=?,"
@@ -653,6 +659,36 @@ class AlertIngest:
                             row_d["id"],
                         ),
                     )
+                    # AM 显式非 firing：与 webhook resolved 同语义，闭环 episode
+                    if (
+                        not am_firing
+                        and source_state == "resolved"
+                        and row_d.get("status") == "firing"
+                    ):
+                        conn.execute(
+                            "UPDATE alert_episodes SET status='resolved' WHERE id=?",
+                            (row_d["id"],),
+                        )
+                        conn.execute(
+                            "INSERT INTO events(incident_id, episode_id, at, type, title,"
+                            " payload_json, source_state) VALUES(?,?,?,?,?,?,?)",
+                            (
+                                row_d.get("incident_id") or "",
+                                row_d["id"],
+                                t,
+                                "alert_resolved",
+                                f"{row_d.get('alertname') or 'unknown'} resolved",
+                                json.dumps(
+                                    {
+                                        "episode_id": row_d["id"],
+                                        "alertname": row_d.get("alertname") or "unknown",
+                                        "via": "reconcile_seen_resolved",
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                "resolved",
+                            ),
+                        )
                     sync_ids.append(row_d["id"])
                     continue
 
@@ -690,21 +726,51 @@ class AlertIngest:
                     )
                 sync_ids.append(eid)
 
-            # 本地仍 firing、本次对账未见 → 只记 not_seen，绝不自动 recovered
+            # 本地仍 firing、本次对账未见：
+            # - AM 健康且连续缺席 ≥ ABSENCE_RESOLVE_SEC → 判定恢复（拉取兜底）
+            # - 否则只记 not_seen，等待显式恢复或下一轮对账
             locals_firing = conn.execute(
-                "SELECT id, incident_id, alertname FROM alert_episodes"
+                "SELECT id, incident_id, alertname, fingerprint, starts_at_norm,"
+                " last_seen, source_state FROM alert_episodes"
                 " WHERE source_id=? AND status='firing'",
                 (self.source_id,),
             ).fetchall()
             for r in locals_firing:
-                row_full = conn.execute(
-                    "SELECT fingerprint, starts_at_norm FROM alert_episodes WHERE id=?",
-                    (r["id"],),
-                ).fetchone()
-                fp_key = f"{row_full['fingerprint']}|{row_full['starts_at_norm']}" if row_full else ""
+                fp_key = f"{r['fingerprint']}|{r['starts_at_norm']}" if r else ""
                 if fp_key and fp_key in seen_fps:
                     continue
                 not_seen += 1
+                stale = (t - float(r["last_seen"] or 0)) >= ABSENCE_RESOLVE_SEC
+                if stale and (r["source_state"] or "") != "quarantine":
+                    resolved_by_absence += 1
+                    conn.execute(
+                        "UPDATE alert_episodes SET status='resolved', source_state='resolved',"
+                        " last_reconciled_at=? WHERE id=?",
+                        (t, r["id"]),
+                    )
+                    conn.execute(
+                        "INSERT INTO events(incident_id, episode_id, at, type, title,"
+                        " payload_json, source_state) VALUES(?,?,?,?,?,?,?)",
+                        (
+                            r["incident_id"] or "",
+                            r["id"],
+                            t,
+                            "alert_resolved",
+                            f"{r['alertname']} resolved",
+                            json.dumps(
+                                {
+                                    "episode_id": r["id"],
+                                    "alertname": r["alertname"],
+                                    "via": "reconcile_absence",
+                                    "grace_sec": ABSENCE_RESOLVE_SEC,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            "resolved",
+                        ),
+                    )
+                    sync_ids.append(r["id"])
+                    continue
                 conn.execute(
                     "UPDATE alert_episodes SET source_state='not_seen', last_reconciled_at=?"
                     " WHERE id=?",
@@ -745,6 +811,7 @@ class AlertIngest:
             "imported": imported,
             "updated": updated,
             "not_seen": not_seen,
+            "resolved_by_absence": resolved_by_absence,
             "source_ok": True,
             "source_health": "ok",
             "at": t,
