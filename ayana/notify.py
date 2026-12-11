@@ -87,7 +87,7 @@ class Notifier:
         channel: str = "",
         channel_id: str = "",
     ) -> bool:
-        # 显式指定渠道：单路插入（nodewatch / 测试）
+        # 显式指定渠道：单路插入（测试）
         if channel_id:
             return self._insert_outbox(
                 dedup_key=dedup_key,

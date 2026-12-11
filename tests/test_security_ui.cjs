@@ -99,7 +99,6 @@ const incidentReply = {
     title: "TargetDown",
     status_zh: "处理中",
     stage_zh: "观察中",
-    why_human: "",
     suggestion: "持续观察中，稍候刷新",
     timeline: [{ time: 1, label: "发现异常", type: "incident_opened" }],
   },

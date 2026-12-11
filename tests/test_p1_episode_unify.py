@@ -267,8 +267,8 @@ class TestHasBlockingObligations(unittest.TestCase):
     def _seed_incident(self):
         self.db.execute(
             "INSERT INTO incidents(id, title, asset_id, object_id, status, stage,"
-            " need_human, generation, created_at, updated_at)"
-            " VALUES('inc1','t','host1','obj1','open','pending',0,1,?,?)",
+            " generation, created_at, updated_at)"
+            " VALUES('inc1','t','host1','obj1','open','pending',1,?,?)",
             (now(), now()),
         )
 
@@ -307,13 +307,6 @@ class TestHasBlockingObligations(unittest.TestCase):
         self.assertFalse(self.inc.has_blocking_obligations("inc1"))
 
 
-
-
-
-
-    def test_need_human_blocks(self):
-        self.db.execute("UPDATE incidents SET need_human=1 WHERE id='inc1'")
-        self.assertTrue(self.inc.has_blocking_obligations("inc1"))
 
 
 

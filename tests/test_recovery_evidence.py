@@ -15,6 +15,15 @@ from ayana.db import Database, now
 from ayana.incidents import IncidentService
 
 
+def make_asset(db, aid):
+    """登记资产：未登记资产的告警不进事件。"""
+    db.execute(
+        "INSERT INTO assets(id,display_name,read_alias,write_alias,created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?)",
+        (aid, aid, aid, aid + "-exec", now(), now()),
+    )
+
+
 def make_episode(db, inc_id, *, ep_id, status="firing", alertname="TargetDown",
                  asset="host-a", object_id="web", first_seen=None):
     db.execute(
@@ -30,9 +39,9 @@ def make_episode(db, inc_id, *, ep_id, status="firing", alertname="TargetDown",
 def make_incident(db, inc_id, *, status="open", generation=1):
     db.execute(
         "INSERT INTO incidents(id, title, asset_id, object_id, severity, status, stage,"
-        " need_human, summary, generation, outcome, created_at, updated_at)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (inc_id, "t", "host-a", "web", "warning", status, "pending", 0, "",
+        " summary, generation, outcome, created_at, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (inc_id, "t", "host-a", "web", "warning", status, "pending", "",
          generation, "", now(), now()),
     )
 
@@ -44,6 +53,7 @@ class RecoveryFlowTests(unittest.TestCase):
         self.inc = IncidentService(self.db)
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.close)
+        make_asset(self.db, "host-a")
 
     def _incident(self, inc_id="inc1"):
         return self.db.query_one("SELECT * FROM incidents WHERE id=?", (inc_id,))
@@ -160,6 +170,7 @@ class AbsenceResolveTests(unittest.TestCase):
         self.ingest = AlertIngest(self.db, incidents=self.inc, notifier=None)
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.close)
+        make_asset(self.db, "gw")
 
     @staticmethod
     def _alert():

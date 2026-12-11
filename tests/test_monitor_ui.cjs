@@ -26,7 +26,7 @@ class Element {
   appendChild(child) { child.parent = this; this.children.push(child); if (this.tagName === "SELECT" && this.children.length === 1) this._value = child.value; return child; }
   setAttribute(name, value) { if (name === "class") this.className = value; else if (name === "value") this._value = String(value); else this[name] = value; }
   addEventListener(type, listener) { (this.listeners[type] ||= []).push(listener); }
-  async dispatch(type) { for (const listener of this.listeners[type] || []) await listener({ target: this }); }
+  async dispatch(type, event = {}) { for (const listener of this.listeners[type] || []) await listener({ target: this, preventDefault: () => {}, ...event }); }
   async click() { if (!this.disabled) await this.dispatch("click"); }
   closest(selector) { return this.tagName.toLowerCase() === selector ? this : this.parent ? this.parent.closest(selector) : null; }
   querySelectorAll(selector) {
@@ -75,12 +75,16 @@ function environment(customReply) {
     api: async (url, options = {}) => { const request = { url, body: options.body ? JSON.parse(options.body) : null }; calls.push(request); const result = customReply && customReply(request, defaultReply); return result === undefined ? defaultReply(url) : await result; },
     badge: (label, cls) => { const node = new Element("span"); node.className = "badge " + cls; node.textContent = label; return node; },
     fmtTime: (value) => "最近 " + value,
+    fmtNum: (value) => String(value),
+    setTabHash: (tab, focus) => { state.hash = focus ? "#" + tab + "/" + focus : "#" + tab; },
+    activateTab: (tab, focus) => { state.tab = tab; state.focus = focus || ""; },
     showModal: (title, children) => { nodes.get("modal-title").textContent = title; nodes.get("modal-body").innerHTML = ""; children.forEach((child) => nodes.get("modal-body").appendChild(child)); nodes.get("modal").classList.remove("hidden"); },
   });
   const cut = (start, end) => { const from = source.indexOf(start); assert.ok(from >= 0, start); const to = source.indexOf(end, from); assert.ok(to > from, end); return source.slice(from, to); };
   for (const [start, end] of [
     ["function el(", "async function api("], ["function fillSelect(", "async function refreshTab("],
     ["function setMonitorSub(", "function setNotifySub("], ["function checkHostLabel(", 'on("overview-goto-monitor"'],
+    ["function fmtUptime(", "async function renderOverview("],
     ["const monitorState", "/* ---- 通知渠道"],
   ]) vm.runInContext(cut(start, end), context);
   return { nodes, calls, state, run: (code) => vm.runInContext(code, context) };
@@ -323,6 +327,36 @@ test("completed check creation returns to its host resource summary", async () =
   await env.run("refreshResourceAfterCheck('control', true)");
   assert.equal(env.state.monitorSub, "metrics"); assert.equal(env.nodes.get("monitor-host").value, "control");
   assert.ok(env.nodes.get("monitor-business").textContent.includes("网站可用性"));
+});
+
+test("overview server cards open the host resource view as detail links", async () => {
+  const env = environment();
+  const build = (asset) => env.run("buildServerCard(" + JSON.stringify(asset) + ")");
+  const card = build({
+    id: "sora", display_name: "Sora", host: "10.0.0.2",
+    health_dot: { cls: "ok", label: "正常" },
+    metrics: { cpu: 3, memory: 16, disk: 13, load1: 0.2, uptime: 86400, heartbeat_at: 1, states: {} },
+  });
+  assert.equal(card.role, "button"); assert.equal(card.tabindex, "0");
+  await card.dispatch("click");
+  assert.equal(env.state.tab, "monitor"); assert.equal(env.state.focus, "sora");
+  assert.equal(env.state.monitorSub, "metrics"); assert.equal(env.run("monitorState.host"), "sora");
+  await env.run("renderMonitor()");
+  assert.equal(env.nodes.get("monitor-host").value, "sora");
+  assert.ok(env.nodes.get("monitor-body").textContent.includes("sora 1h 当前指标"));
+  assert.equal(env.state.hash, "#monitor/sora");
+  const keyboardCard = build({ id: "control", display_name: "Control", health_dot: {}, metrics: {} });
+  await keyboardCard.dispatch("keydown", { key: "Enter" });
+  assert.equal(env.run("monitorState.host"), "control");
+});
+
+test("a resource deep link restores its host and keeps the link after refresh", async () => {
+  const env = environment();
+  env.state.focus = "sora";
+  await env.run("renderMonitor()");
+  assert.equal(env.nodes.get("monitor-host").value, "sora");
+  assert.ok(env.nodes.get("monitor-body").textContent.includes("sora 1h 当前指标"));
+  assert.equal(env.state.hash, "#monitor/sora");
 });
 
 (async () => {

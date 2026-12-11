@@ -1,6 +1,6 @@
 [project]
 name = "ayana"
-version = "0.10.7"
+version = "0.10.12"
 description = "Ayana — monitoring, alerting and evidence-backed recovery notification console"
 requires-python = ">=3.11"
 dependencies = ["aiohttp>=3.9", "cryptography>=42"]

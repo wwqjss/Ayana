@@ -84,8 +84,8 @@ class FreshInstallDbTests(unittest.TestCase):
         self.addCleanup(db.close)
         # 模拟用户登记与个人环境同名的资产
         db.execute(
-            "INSERT INTO assets(id,display_name,read_alias,write_alias,prom_asset,host,enabled,created_at,updated_at)"
-            " VALUES('nerv','nerv','nerv','nerv-exec','nerv','10.0.0.1',1,?,?)",
+            "INSERT INTO assets(id,display_name,read_alias,write_alias,prom_asset,host,created_at,updated_at)"
+            " VALUES('nerv','nerv','nerv','nerv-exec','nerv','10.0.0.1',?,?)",
             (db_now(), db_now()),
         )
         # 原生检查已随 SSH 退役；业务项只可能来自 REQUIRED_CHECKS + Prometheus

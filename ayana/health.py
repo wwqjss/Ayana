@@ -483,7 +483,7 @@ def system_health_ratio(
             "state": state,
         }
 
-    # 主机基础资源并入「主机状态采集」：仅观测中的主机进分母（与总览「需要关注」取坏口径一致）
+    # 主机基础资源并入「主机状态采集」：仅观测中的主机进分母（与总览异常主机取坏口径一致）
     host_rows = [
         r for r in (host_items or [])
         if (r.get("state") or "").lower() in HOST_OBSERVED_STATES

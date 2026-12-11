@@ -168,7 +168,6 @@ const ZH = {
   verifying: "验证中",
   watching: "观察中",
   done: "完成",
-  need_human: "需人工",
   // action state
   proposed: "已提案",
   approved: "已批准",
@@ -184,9 +183,6 @@ const ZH = {
   PrometheusNotConnectedToAlertmanager: "Prometheus 未连接告警",
   DiskUsageHigh: "磁盘使用率过高",
   MemoryLow: "可用内存不足",
-  // need_human 原因码
-  recovery_evidence_timeout: "恢复证据缺失超时",
-  manual_review: "人工复核",
 };
 
 function zh(s) {
@@ -581,13 +577,13 @@ function setNotifySub(sub) {
     sub = "messages";
     if (typeof openSettings === "function") openSettings("notifications");
   }
-  sub = ["outbox", "nodewatch"].includes(sub) ? sub : "messages";
+  sub = sub === "outbox" ? sub : "messages";
   state.notifySub = sub;
   document.querySelectorAll("#notify-subnav .subtab").forEach((button) => {
     button.classList.toggle("active", button.dataset.sub === sub);
     button.setAttribute("aria-selected", String(button.dataset.sub === sub));
   });
-  ["channels", "messages", "outbox", "nodewatch"].forEach((key) => {
+  ["channels", "messages", "outbox"].forEach((key) => {
     const panel = $("notify-sub-" + key);
     if (panel) panel.classList.toggle("hidden", key !== sub);
   });
@@ -615,7 +611,6 @@ document.addEventListener("click", (e) => {
     return;
   }
   else setNotifySub(t.dataset.sub);
-  if (nav.id === "notify-subnav" && t.dataset.sub === "nodewatch") renderNodeWatch();
   if (nav.id === "monitor-subnav" && t.dataset.sub === "hosts") renderConnections();
   if (nav.id === "monitor-subnav" && ["metrics", "onboard"].includes(t.dataset.sub)) renderMonitor();
   if (nav.id === "notify-subnav" && t.dataset.sub === "messages") renderMessages();
@@ -623,7 +618,6 @@ document.addEventListener("click", (e) => {
     const b = $("notify-outbox-refresh");
     if (b) b.click();
   }
-  if (nav.id === "notify-subnav" && t.dataset.sub === "nodewatch") renderNodeWatch();
 });
 
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -745,7 +739,6 @@ async function refreshTab() {
   }
   if (state.tab === "notify") {
     if (state.notifySub === "messages") await renderMessages();
-    else if (state.notifySub === "nodewatch") await renderNodeWatch();
     else await renderNotify();
   }
   if (state.tab === "audit") await renderAudit();
@@ -859,6 +852,94 @@ function buildIncIndex(openIncs) {
   return idx;
 }
 
+/** 服务器状态小卡：左半圆环（CPU/内存/磁盘百分数），右半 1m/5m/15m、运行时长、心跳 */
+function fmtUptime(sec) {
+  if (sec == null || !(sec >= 0)) return "—";
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function fmtAgo(ts) {
+  if (!ts) return "—";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 60) return `${s}s 前`;
+  if (s < 3600) return `${Math.round(s / 60)}m 前`;
+  return `${Math.round(s / 3600)}h 前`;
+}
+
+function srvRing(label, value, state) {
+  const C = 2 * Math.PI * 19;
+  const pct = value == null || isNaN(value) ? null : Math.max(0, Math.min(100, value));
+  const cls = pct == null ? "dim" : state === "bad" ? "bad" : state === "warn" ? "warn" : "ok";
+  const dash = pct == null ? 0 : (C * pct / 100);
+  const cell = el("div", { class: "ov-ring-cell" });
+  const ring = el("div", { class: "ov-ring " + cls });
+  ring.innerHTML =
+    '<svg width="48" height="48" viewBox="0 0 48 48">' +
+    '<circle cx="24" cy="24" r="19" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="3.5"/>' +
+    '<circle cx="24" cy="24" r="19" fill="none" stroke-width="3.5" stroke-linecap="round"' +
+    ' transform="rotate(-90 24 24)" stroke-dasharray="' + dash.toFixed(1) + " " + C.toFixed(1) + '"/>' +
+    "</svg>";
+  ring.appendChild(el("span", { class: "ov-ring-val", text: pct == null ? "—" : Math.round(pct) + "%" }));
+  cell.appendChild(ring);
+  cell.appendChild(el("div", { class: "ov-ring-label", text: label }));
+  return cell;
+}
+
+function buildServerCard(a) {
+  const dot = a.health_dot || {};
+  const m = a.metrics || {};
+  const states = m.states || {};
+  const fmtLoad = (v) => (v == null || isNaN(v) ? "—" : fmtNum(v));
+  const sub = a.host || a.prom_asset || "";
+  const name = a.display_name || a.id;
+  const open = () => openHostResources(a.id);
+  const card = el("div", {
+    class: "ov-srv", role: "button", tabindex: "0",
+    title: `${name} · 查看资源详情`,
+    onclick: open,
+    onkeydown: (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+    },
+  });
+  card.appendChild(el("div", { class: "ov-srv-top" }, [
+    el("div", { class: "ov-srv-id" }, [
+      el("span", { class: "ov-srv-dot " + (dot.cls || "dim") }),
+      el("div", { class: "ov-srv-idtext" }, [
+        el("div", { class: "ov-srv-name", text: name }),
+        sub ? el("div", { class: "ov-srv-sub", text: sub }) : el("span"),
+      ]),
+    ]),
+    el("span", { class: "badge " + (dot.cls || "dim"), text: dot.label || "暂无数据" }),
+  ]));
+  const body = el("div", { class: "ov-srv-body" }, [
+    el("div", { class: "ov-srv-rings" }, [
+      srvRing("CPU", m.cpu, states.cpu),
+      srvRing("内存", m.memory, states.memory),
+      srvRing("磁盘", m.disk, states.disk),
+    ]),
+    el("div", { class: "ov-srv-info" }, [
+      el("div", { class: "ov-srv-loads" }, [
+        el("span", {}, [el("i", { text: "1m" }), document.createTextNode(fmtLoad(m.load1))]),
+        el("span", {}, [el("i", { text: "5m" }), document.createTextNode(fmtLoad(m.load5))]),
+        el("span", {}, [el("i", { text: "15m" }), document.createTextNode(fmtLoad(m.load15))]),
+      ]),
+      el("div", { class: "ov-srv-row" }, [
+        el("span", { class: "k", text: "运行时长" }),
+        el("span", { class: "v", text: fmtUptime(m.uptime) }),
+      ]),
+      el("div", { class: "ov-srv-row" }, [
+        el("span", { class: "k", text: "心跳" }),
+        el("span", { class: "v beat", text: fmtAgo(m.heartbeat_at) }),
+      ]),
+    ]),
+  ]);
+  card.appendChild(body);
+  return card;
+}
+
 /** 总览 — 状态 → 待办 → MAGI / 基础设施 */
 async function renderOverview() {
   if (state._overviewLoading) return;
@@ -870,16 +951,7 @@ async function renderOverview() {
     root.innerHTML = "";
     const hr = res.health_ratio || {};
     const openIncs = res.open_incidents || [];
-    const needHuman = res.need_human || [];
     const openN = openIncs.length;
-    const humanN = needHuman.length;
-    const src = res.sources || {};
-    const promBad = src.prometheus_unhealthy || 0;
-    const businessTotals = (res.assets || []).reduce((sum, asset) => {
-      const business = asset.business_summary || {};
-      ["total", "healthy", "unknown", "failed"].forEach((key) => { sum[key] += Number(business[key]) || 0; });
-      return sum;
-    }, { total: 0, healthy: 0, unknown: 0, failed: 0 });
     const badHosts = (res.assets || []).filter((a) => {
       const st = (a.health && a.health.state) || "";
       const ds = (a.health_dot && a.health_dot.state) || "";
@@ -887,12 +959,11 @@ async function renderOverview() {
         || ds === "bad" || ds === "warn" || ds === "collect_error";
     });
 
-    /* 状态胶囊：正常 / 存在异常 / 需人工介入 / 暂无数据 */
+    /* 状态胶囊：正常 / 存在异常 / 暂无数据 */
     const hasData = (hr.total || 0) > 0 || openN > 0 || (res.assets || []).length > 0;
     let pill = { text: "运行正常", cls: "ok" };
     if (!hasData) pill = { text: "暂无数据", cls: "dim" };
-    else if (humanN) pill = { text: "需人工介入", cls: "bad" };
-    else if (openN || badHosts.length || promBad) pill = { text: "存在异常", cls: "warn" };
+    else if (openN || badHosts.length) pill = { text: "存在异常", cls: "warn" };
     else if ((hr.total || 0) === 0) pill = { text: "暂无数据", cls: "dim" };
     if (res.summary) pill = {text:res.summary.label, cls:res.summary.state};
 
@@ -905,7 +976,7 @@ async function renderOverview() {
     ]);
     root.appendChild(head);
 
-    /* 指标条：业务监测 / 活跃事件 / 需人工 */
+    /* 指标条：业务监测 / 活跃事件 */
     const tile = (label, value, cls) => el("div", { class: "ov-tile" }, [
       el("div", { class: "ov-tile-label", text: label }),
       el("div", { class: "ov-tile-value " + cls, text: value }),
@@ -913,53 +984,9 @@ async function renderOverview() {
     const tiles = el("div", { class: "ov-tiles" }, [
       tile("业务监测", res.monitoring ? res.monitoring.label : (hr.label || "暂无数据"), res.monitoring ? res.monitoring.state : (hr.color || "dim")),
       tile("活跃事件", String(openN), openN ? "warn" : ""),
-      tile("需人工", String(humanN), humanN ? "bad" : ""),
     ]);
     root.appendChild(tiles);
     if (res.monitoring) root.appendChild(el("p", {class:"muted small", text:`监测主机 ${res.monitoring.total} 台 · 正常 ${res.monitoring.healthy} · 异常 ${res.monitoring.failed} · 未观测完整 ${res.monitoring.unknown}`}));
-
-    /* 需要关注：人工待办 + 异常主机（异常优先） */
-    const attention = el("div", { class: "ov-card" });
-    const attHead = el("div", { class: "ov-card-head" }, [el("h2", { text: "需要关注" })]);
-    const workItems = res.attention_items || needHuman.map(i => ({title:i.title, incident_id:i.id, reasons:["需要人工处理"]}));
-    const attN = workItems.length + badHosts.length;
-    if (attN) attHead.appendChild(el("span", { class: "badge warn", text: attN + " 项" }));
-    attention.appendChild(attHead);
-    if (!attN) {
-      attention.appendChild(el("div", { class: "ov-empty", text: "当前没有待人工处理事项。" }));
-    } else {
-      workItems.forEach((i) => {
-        attention.appendChild(el("div", {
-          class: "ov-row", onclick: () => openIncidentDetail(i.incident_id),
-        }, [
-          el("div", { class: "ov-row-icon", text: "⚠", style: "color:var(--warn)" }),
-          el("div", { class: "ov-row-main" }, [
-            el("div", { class: "ov-row-title", text: zh(i.title || "") }),
-            el("div", { class: "ov-row-sub", text:(i.reasons || []).join("；") }),
-          ]),
-          badge("待关注", "warn"),
-        ]));
-      });
-      badHosts.forEach((a) => {
-        const h = computeAssetHealth(a, openIncs);
-        attention.appendChild(el("div", {
-          class: "ov-row", onclick: () => {
-            setMonitorSub("metrics");
-            activateTab("monitor", "");
-            monitorState.host = a.id;
-            renderMonitor();
-          },
-        }, [
-          el("div", { class: "ov-row-icon", text: "⚠", style: "color:var(--warn)" }),
-          el("div", { class: "ov-row-main" }, [
-            el("div", { class: "ov-row-title", text: `${a.id} · ${a.display_name}` }),
-            el("div", { class: "ov-row-sub", text: h.coverage || "" }),
-          ]),
-          badge(h.health, h.healthCls),
-        ]));
-      });
-    }
-    root.appendChild(attention);
 
     /* MAGI 健康状态 */
     const magi = el("div", { class: "ov-card" });
@@ -998,100 +1025,25 @@ async function renderOverview() {
     }
     root.appendChild(magi);
 
-    /* 基础设施概况：节点守望 + 采集概况 */
-    const infra = el("div", { class: "ov-card" });
-    infra.appendChild(el("div", { class: "ov-card-head" }, [el("h2", { text: "基础设施概况" })]));
-    const nw = res.node_watch || { level: "off", peers: [] };
-    const nwCls = { ok: "ok", warn: "warn", bad: "bad", off: "dim" }[nw.level] || "dim";
-    const nwText = nw.level === "off" ? "未启用" : nw.level === "ok" ? "在线" : nw.level === "bad" ? "异常" : "关注";
-    infra.appendChild(el("div", { class: "ov-row", onclick: () => activateTab("notify", "nodewatch"), style: "cursor:pointer" }, [
-      el("div", { class: "ov-row-main" }, [
-        el("div", { class: "ov-row-title", text: "节点守望" }),
-        el("div", { class: "ov-row-sub", text: nw.level === "off" ? "尚未开启节点守望，可到「连接 → 节点守望」配对。" : `对端 ${(nw.peers || []).length} 个` }),
-      ]),
-      badge(nwText, nwCls),
-    ]));
-    infra.appendChild(el("div", { class: "ov-row" }, [
-      el("div", { class: "ov-row-main" }, [
-        el("div", { class: "ov-row-title", text: "Prometheus 采集" }),
-        el("div", { class: "ov-row-sub", text: src.prometheus_error ? "Prometheus 不可达；原生检查仍独立运行。" : `${src.prometheus_targets ?? 0} 个目标 · ${promBad} 个异常` }),
-      ]),
-      badge(src.prometheus_error ? "未接入" : promBad ? "有异常" : "正常", src.prometheus_error ? "dim" : promBad ? "bad" : "ok"),
-    ]));
-    if (businessTotals.total) {
-      infra.appendChild(el("div", { class: "ov-row" }, [
-        el("div", { class: "ov-row-main" }, [
-          el("div", { class: "ov-row-title", text: "业务检查" }),
-          el("div", { class: "ov-row-sub", text: `${businessTotals.healthy} 项正常，${businessTotals.failed} 项异常，${businessTotals.unknown} 项未确定` }),
-        ]),
-        badge(businessTotals.failed ? "有异常" : businessTotals.unknown ? "待观察" : "正常", businessTotals.failed ? "bad" : businessTotals.unknown ? "warn" : "ok"),
-      ]));
+    /* 服务器状态总览 */
+    const servers = res.assets || [];
+    const srvCard = el("div", { class: "ov-card" });
+    const srvHead = el("div", { class: "ov-card-head" }, [el("h2", { text: "服务器状态总览" })]);
+    const okN = servers.filter((a) => ((a.health_dot || {}).state) === "ok").length;
+    srvHead.appendChild(el("span", { class: "muted small", text: `${okN} / ${servers.length} 正常` }));
+    srvCard.appendChild(srvHead);
+    if (!servers.length) {
+      srvCard.appendChild(el("div", { class: "ov-empty", text: "暂无登记主机。" }));
+    } else {
+      const grid = el("div", { class: "ov-servers" });
+      servers.forEach((a) => grid.appendChild(buildServerCard(a)));
+      srvCard.appendChild(grid);
     }
-    root.appendChild(infra);
+    root.appendChild(srvCard);
+
   } finally {
     state._overviewLoading = false;
   }
-}
-
-/** 节点守望总览卡：对端在线情况 + 心跳周期 */
-function buildNodeWatchCard(nw) {
-  const card = el("div", { class: "card", style: "margin-bottom:16px" });
-  card.appendChild(el("h2", { text: "节点守望" }));
-  const data = nw || { level: "off", peers: [] };
-  const levelCls = { ok: "ok", warn: "warn", bad: "bad", off: "dim" }[data.level] || "dim";
-  const roleBits = [];
-  if (data.send_enabled) roleBits.push(`发送 · 间隔 ${data.interval_sec ?? 60}s`);
-  if (data.recv_enabled) roleBits.push(`接收 · 超时 ${data.timeout_sec ?? 180}s`);
-  const roleText = roleBits.length ? roleBits.join(" / ") : "未启用";
-  card.appendChild(el("div", {
-    style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px",
-  }, [
-    el("div", { class: "muted small", text: roleText }),
-    badge(data.level === "off" ? "未启用" : data.level === "ok" ? "在线" : data.level === "bad" ? "异常" : "关注", levelCls),
-  ]));
-
-  const peers = data.peers || [];
-  if (!peers.length && data.send_enabled) {
-    const last = data.last_send || {};
-    const okCls = last.ok === true ? "ok" : last.ok === false ? "bad" : "dim";
-    const okText = last.ok === true ? "发送正常" : last.ok === false ? "发送失败" : "等待首次发送";
-    card.appendChild(el("div", {
-      style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0",
-    }, [
-      el("div", {}, [
-        el("div", { text: data.send_node_id || "对端", style: "font-size:14px" }),
-        el("div", { class: "muted small", text: data.send_target || "未设置目标地址" }),
-      ]),
-      badge(okText, okCls),
-    ]));
-  } else if (!peers.length) {
-    card.appendChild(el("p", {
-      class: "muted small",
-      text: data.level === "off" ? "尚未开启节点守望，可到「连接 → 节点守望」配对。" : "还没有对端记录，完成配对后会出现在这里。",
-    }));
-  } else {
-    peers.forEach((p) => {
-      const age = p.last_seen_at ? Math.max(0, Math.round(Date.now() / 1000 - Number(p.last_seen_at))) : null;
-      const statusCls = p.status === "online" ? "ok" : p.status === "down" || p.incident_open ? "bad" : "warn";
-      const statusText = p.status === "online" ? "在线" : p.status === "down" ? "失联" : p.status === "suspect" ? "可疑" : "未知";
-      card.appendChild(el("div", {
-        style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer",
-        onclick: () => {
-          activateTab("notify", "nodewatch");
-        },
-      }, [
-        el("div", {}, [
-          el("div", { text: String(p.node_id || "?"), style: "font-size:14px" }),
-          el("div", {
-            class: "muted small",
-            text: age == null ? "尚未收到心跳" : `最近心跳 ${age < 90 ? age + " 秒前" : Math.round(age / 60) + " 分钟前"}`,
-          }),
-        ]),
-        badge(statusText, statusCls),
-      ]));
-    });
-  }
-  return card;
 }
 
 /** 系统健康度卡片：唯一分数 + MAGI 三行分项拆解（非独立评分） */
@@ -1244,7 +1196,6 @@ function loopOutcome(inc) {
   const outcome = inc.outcome || "";
   const recovered = inc.status === "resolved" && outcome === "recovered" && recovery.confirmed === true
     && Number(recovery.generation) === generation && Number(proof.generation) === generation && proof.verdict === "green";
-  const needHuman = inc.status === "open" && !!inc.need_human;
   let recoverLabel = "处理中";
   let recoverCls = "warn";
   if (inc.status === "closed") {
@@ -1259,9 +1210,6 @@ function loopOutcome(inc) {
   } else if (outcome === "closed_unverified") {
     recoverLabel = "已关闭（未证实恢复）";
     recoverCls = "dim";
-  } else if (needHuman) {
-    recoverLabel = "需人工";
-    recoverCls = "bad";
   } else if (outcome === "unrecovered") {
     recoverLabel = "未恢复";
     recoverCls = "bad";
@@ -1278,8 +1226,6 @@ function loopOutcome(inc) {
     recoverCls,
     outcome,
     generation,
-    needHuman,
-    needReason: needHuman ? inc.need_human_reason || "" : "",
   };
 }
 
@@ -1307,7 +1253,7 @@ function renderLoopSteps(loop, sum) {
   ));
   wrap.appendChild(step(
     "处理进度",
-    sum.status !== "open" ? "已结束" : sum.need_human ? "需要人工" : zh(sum.stage || "pending"),
+    sum.status !== "open" ? "已结束" : zh(sum.stage || "pending"),
     null
   ));
   wrap.appendChild(step(
@@ -1318,7 +1264,7 @@ function renderLoopSteps(loop, sum) {
   ));
   wrap.appendChild(step(
     "是否恢复",
-    loop.needHuman ? (loop.needReason || "需人工介入") : loop.recoverLabel,
+    loop.recoverLabel,
     { label: loop.recoverLabel, cls: loop.recoverCls }
   ));
   return wrap;
@@ -1368,7 +1314,7 @@ async function renderIncidents() {
       body.appendChild(el("tr",{},[
         el("td",{},[el("strong",{text:title})]), el("td",{text:object}),
         el("td",{},[badge(result.recoverLabel,result.recoverCls)]),
-        el("td",{text:inc.status!=="open" ? "已结束" : inc.need_human ? "需要人工" : zh(inc.stage || "pending")}),
+        el("td",{text:inc.status!=="open" ? "已结束" : zh(inc.stage || "pending")}),
         el("td",{},[el("div",{text:fmtTime(start)}),el("div",{class:"muted small",text:duration})]),
         el("td",{},[el("button",{class:"btn small",text:"查看详情",onclick:()=>openIncidentDetail(inc.id)})]),
       ]));
@@ -1402,16 +1348,7 @@ async function openIncidentDetail(incId) {
       + (inc.resolved_at ? ` · 解决 ${fmtTime(inc.resolved_at)}` : ""),
   }));
 
-  // 为什么需要人工
-  if (sum.why_human) {
-    const box = el("div", {
-      style: "background:rgba(229,192,123,.12);border-radius:8px;padding:12px;margin:12px 0",
-    });
-    box.appendChild(el("div", { text: "为什么需要你", style: "font-weight:600;margin-bottom:4px" }));
-    box.appendChild(el("div", { text: sum.why_human }));
-    if (sum.suggestion) box.appendChild(el("div", { class: "muted small", text: sum.suggestion, style: "margin-top:6px" }));
-    body.appendChild(box);
-  } else if (sum.suggestion) {
+  if (sum.suggestion) {
     body.appendChild(el("p", { class: "muted small", text: sum.suggestion }));
   }
 
@@ -1650,9 +1587,6 @@ function detailRows(pairs) {
 
 function openHostDetail(a) {
   const kids = [];
-  kids.push(el("div", { style: "margin:0 0 14px;display:flex;gap:8px;flex-wrap:wrap" }, [
-    badge(a.enabled ? "已启用" : "已停用", a.enabled ? "ok" : "dim"),
-  ]));
   kids.push(detailRows([
     ["主机 ID", a.id],
     ["监控地址", a.host || "未登记"],
@@ -1664,24 +1598,30 @@ function openHostDetail(a) {
       onclick: () => { closeDrawer(); openHostEdit(a); },
     }),
     el("button", {
-      class: "btn", type: "button", text: a.enabled ? "停用" : "启用",
-      onclick: async () => {
-        const result = await api(`/api/assets/${a.id}/update`, {
-          method: "POST", body: JSON.stringify({ enabled: !a.enabled }),
-        }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
-        if (!result.ok) { showModal("操作失败", [el("p", { text: result.hint || result.error || "主机状态未保存，请重试。" })]); return; }
-        closeDrawer();
-        renderConnections();
-      },
-    }),
-    el("button", {
       class: "btn danger", type: "button", text: "删除主机",
       onclick: async () => {
         if (!confirm(`删除主机 ${a.id}？会一并删除其对象。`)) return;
         const r = await api(`/api/assets/${a.id}`, { method: "DELETE" }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
-        if (!r.ok) { showModal("删除失败", [el("p", { text: r.hint || r.error || "主机未删除，请重试。" })]); return; }
-        closeDrawer();
-        renderConnections();
+        if (r.ok) { closeDrawer(); renderConnections(); return; }
+        if (r.error === "asset_busy") {
+          const n = r.open_incidents || 0;
+          showModal("无法删除", [
+            el("p", { text: r.hint || `该主机还有 ${n} 个未关闭事件。` }),
+            el("p", { class: "muted small", text: "强制删除会先把这些事件标记为人工关闭（不计为已恢复），再删除主机。" }),
+            el("button", {
+              class: "btn danger", type: "button", text: "强制删除（一并关闭事件）",
+              onclick: async () => {
+                const r2 = await api(`/api/assets/${a.id}?force=1`, { method: "DELETE" }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
+                if (!r2.ok) { showModal("删除失败", [el("p", { text: r2.hint || r2.error || "主机未删除，请重试。" })]); return; }
+                closeModal();
+                closeDrawer();
+                renderConnections();
+              },
+            }),
+          ]);
+          return;
+        }
+        showModal("删除失败", [el("p", { text: r.hint || r.error || "主机未删除，请重试。" })]);
       },
     }),
   ]);
@@ -1691,13 +1631,10 @@ function openHostDetail(a) {
 function openHostEdit(a) {
   const nameIn = el("input", { value: a.display_name || "", placeholder: "主机显示名称" });
   const hostIn = el("input", { value: a.host || "", placeholder: "监控地址（IP 或域名）" });
-  const enabledChk = el("input", { type: "checkbox" });
-  enabledChk.checked = !!a.enabled;
   const msg = el("p", { class: "workspace-feedback", "aria-live": "polite" });
   const form = el("div", { class: "form-row workspace-form" }, [
     el("label", {}, [el("span", { text: "名称" }), nameIn]),
     el("label", {}, [el("span", { text: "监控地址" }), hostIn]),
-    el("label", { class: "chk", style: "flex-direction:row;align-items:center;gap:8px" }, [enabledChk, el("span", { text: "启用此主机" })]),
     el("div", { class: "workspace-actions workspace-field-wide" }, [
       el("button", {
         class: "btn primary", type: "button", text: "保存配置",
@@ -1707,7 +1644,6 @@ function openHostEdit(a) {
           const body = {
             display_name: nameIn.value.trim(),
             host: hostIn.value.trim(),
-            enabled: enabledChk.checked,
           };
           const r = await api(`/api/assets/${a.id}/update`, { method: "POST", body: JSON.stringify(body) }).catch(() => ({ ok: false, error: "请求失败，请稍后重试。" }));
           ev.target.disabled = false;
@@ -1752,9 +1688,6 @@ function renderHostList(hosts) {
       el("div", { class: "conn-row-main" }, [
         el("div", { class: "conn-row-title", text: a.display_name || a.id }),
         el("div", { class: "conn-row-sub", text: a.host || "未登记监控地址" }),
-      ]),
-      el("div", { class: "conn-row-status" }, [
-        badge(a.enabled ? "已启用" : "已停用", a.enabled ? "ok" : "dim"),
       ]),
       el("svg", {
         class: "conn-row-chev", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.7",
@@ -2193,9 +2126,18 @@ function renderMonitorHostControls() {
 
 function selectMonitorHost(assetId) {
   monitorState.host = assetId;
+  state.focus = assetId;
   const select = $("monitor-host");
   if (select) select.value = assetId;
   return renderMonitor();
+}
+
+/** 总览服务器卡片入口：切到资源页并定位到该主机（#monitor/<asset> 可深链） */
+function openHostResources(assetId) {
+  if (!assetId) return;
+  monitorState.host = assetId;
+  setMonitorSub("metrics");
+  activateTab("monitor", assetId);
 }
 
 function monitorHasCurrentMetrics(res) {
@@ -2301,7 +2243,11 @@ async function renderMonitor() {
   const hostsRes = await api("/api/monitor/hosts").catch(() => ({ ok: false }));
   if (version !== monitorState.requestVersion) return;
   monitorState.hosts = hostsRes.ok ? hostsRes.hosts || [] : (state.assets || []).map((asset) => ({ asset_id: asset.id, display_name: asset.display_name }));
-  if (!monitorState.hosts.some((host) => host.asset_id === monitorState.host)) monitorState.host = (monitorState.hosts[0] || {}).asset_id || "";
+  // state.focus（#monitor/<asset> 深链 / 卡片入口）指定的主机优先，否则保持现选或首台
+  const focused = monitorState.hosts.find((host) => host.asset_id === state.focus);
+  if (focused) monitorState.host = focused.asset_id;
+  else if (!monitorState.hosts.some((host) => host.asset_id === monitorState.host)) monitorState.host = (monitorState.hosts[0] || {}).asset_id || "";
+  if (state.tab === "monitor" && monitorState.host) setTabHash("monitor", monitorState.host, false);
   const host = monitorState.host, range = monitorState.range;
   const current = () => version === monitorState.requestVersion && monitorState.host === host && monitorState.range === range;
   renderMonitorHostControls();
@@ -3102,6 +3048,7 @@ function checkHostLabel(assetId) {
 async function refreshResourceAfterCheck(assetId, showResources = false) {
   if (showResources && state.tab === "monitor") {
     monitorState.host = assetId;
+    state.focus = assetId;
     setMonitorSub("metrics");
   }
   if (state.tab === "monitor" && state.monitorSub === "metrics") return renderMonitor();
@@ -3118,7 +3065,7 @@ function humanFormError(res, fallback) {
     denied: "当前账号没有此操作的权限，请联系管理员授权。",
     approval_required: "此操作需要管理员批准，请先完成审批。",
     bad_name: "检查名称不符合要求，请使用可读的名称并检查长度。",
-    bad_asset: "选择的主机不存在或已停用，请重新选择。",
+    bad_asset: "选择的主机不存在，请重新选择。",
     asset_not_found: "选择的主机不存在，请重新选择。",
     bad_kind: "请选择系统支持的检查方式。",
     bad_params: "检查目标不完整或格式不正确，请核对标出的字段。",
@@ -3136,203 +3083,6 @@ on("overview-goto-monitor", "click", () => {
 });
 on("overview-goto-incidents", "click", () => activateTab("incidents", ""));
 on("overview-goto-notify", "click", () => activateTab("notify", ""));
-
-/* ---- 节点守望配对 ---- */
-function nwErr(msg, isError = true) {
-  const node = $("nw-err");
-  if (!node) return;
-  node.textContent = msg || "";
-  node.classList.toggle("error", !!msg && isError);
-  node.classList.toggle("success", !!msg && !isError);
-  node.setAttribute("role", msg && isError ? "alert" : "status");
-}
-
-function nwShowRole() {
-  const role = $("nw-role")?.value || "recv";
-  $("nw-recv-box")?.classList.toggle("hidden", role !== "recv");
-  $("nw-send-box")?.classList.toggle("hidden", role !== "send");
-}
-
-function renderNodeWatchSummary(status) {
-  const root = $("nw-status-summary");
-  if (!root) return;
-  root.innerHTML = "";
-  const send = status.send || {}, recv = status.recv || {}, peers = status.peers || [];
-  function card(title, label, color, fields) {
-    const box = el("div", { class: "nodewatch-status-card" });
-    box.appendChild(el("h3", { text: title }));
-    box.appendChild(badge(label, color));
-    const list = el("dl");
-    fields.forEach(([name, value]) => { list.appendChild(el("dt", { text: name })); list.appendChild(el("dd", { text: value })); });
-    box.appendChild(list); root.appendChild(box);
-  }
-  const last = send.last_send || {};
-  card("发送心跳", !send.enabled ? "未启用" : last.ok === true ? "发送正常" : last.ok === false ? "发送失败" : "等待发送",
-    !send.enabled ? "dim" : last.ok === true ? "ok" : last.ok === false ? "bad" : "warn", [
-      ["本机节点", send.node_id || "未配置"], ["目标地址", send.target_url || "未配置"],
-      ["心跳间隔", send.interval_sec != null ? `${send.interval_sec} 秒` : "未设置"],
-      ["最近发送", last.at ? fmtTime(last.at) : "尚未发送"],
-    ]);
-  const allowed = recv.allowed_nodes || [];
-  card("接收心跳", !recv.enabled ? "未启用" : allowed.length ? "接收已启用" : "等待配对", !recv.enabled ? "dim" : allowed.length ? "ok" : "warn", [
-    ["允许的节点", allowed.length ? allowed.join("、") : "尚未配对"],
-    ["失联超时", recv.timeout_sec != null ? `${recv.timeout_sec} 秒` : "未设置"],
-    ["已观测节点", `${peers.length} 个`],
-    ["对外地址", recv.public_base_url || "按当前地址推断"],
-  ]);
-  if (peers.length) {
-    const box = el("div", { class: "nodewatch-status-card nodewatch-peers" });
-    box.appendChild(el("h3", { text: "对端状态" }));
-    peers.forEach((peer) => {
-      const cls = peer.status === "online" ? "ok" : peer.status === "down" || peer.incident_open ? "bad" : "warn";
-      const label = peer.status === "online" ? "在线" : peer.status === "down" ? "失联" : peer.status === "suspect" ? "待确认" : "等待心跳";
-      box.appendChild(el("div", { class: "nodewatch-peer" }, [
-        el("span", { text: peer.node_id || "未命名节点" }), badge(label, cls),
-        el("span", { class: "muted small", text: peer.last_seen_at ? "最近心跳 " + fmtTime(peer.last_seen_at) : "尚未收到心跳" }),
-      ]));
-    }); root.appendChild(box);
-  }
-}
-
-async function renderNodeWatch(options = {}) {
-  if (!options.preserveFeedback) nwErr("");
-  const sequence = (renderNodeWatch.sequence || 0) + 1; renderNodeWatch.sequence = sequence;
-  nwShowRole();
-  try {
-    const res = await api("/api/node-watch/status");
-    if (sequence !== renderNodeWatch.sequence) return;
-    if (!res?.ok) throw new Error(res?.hint || res?.error || "节点状态暂时无法读取，请重试。");
-    const st = res.status || {};
-    const intervalInput = $("nw-interval");
-    if (intervalInput && !intervalInput.dataset.touched && st.send?.interval_sec != null) intervalInput.value = String(st.send.interval_sec);
-    const role = $("nw-role");
-    if (role && !role.dataset.touched) { role.value = st.send?.enabled && !st.recv?.enabled ? "send" : "recv"; nwShowRole(); }
-    renderNodeWatchSummary(st);
-    const output = $("nw-status");
-    if (output) output.textContent = JSON.stringify({
-      send: st.send,
-      recv: { enabled: st.recv?.enabled, allowed_nodes: st.recv?.allowed_nodes, timeout_sec: st.recv?.timeout_sec,
-        fp: st.recv?.fp, public_base_url: st.recv?.public_base_url, probes_configured: st.recv?.probes_configured },
-      peers: (st.peers || []).map((peer) => ({ node_id: peer.node_id, status: peer.status, last_seen_at: peer.last_seen_at, incident_open: peer.incident_open })),
-    }, null, 2);
-  } catch (error) { if (sequence === renderNodeWatch.sequence) nwErr(error.message || "节点状态暂时无法读取，请重试。"); }
-}
-
-on("nw-role", "change", () => { if ($("nw-role")) $("nw-role").dataset.touched = "1"; nwShowRole(); });
-on("nw-refresh", "click", renderNodeWatch);
-on("nw-interval", "input", () => {
-  const input = $("nw-interval");
-  if (input) input.dataset.touched = "1";
-});
-on("nw-save-interval", "click", async () => {
-  nwErr("");
-  try {
-    const raw = ($("nw-interval") && $("nw-interval").value.trim()) || "";
-    if (!raw) {
-      nwErr("请填写心跳间隔（秒）");
-      return;
-    }
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 10) {
-      nwErr("心跳间隔至少 10 秒");
-      return;
-    }
-    const res = await api("/api/node-watch/settings", {
-      method: "POST",
-      body: JSON.stringify({ interval_sec: n }),
-    });
-    if (!res.ok) {
-      nwErr(res.error || "save_failed");
-      return;
-    }
-    if ($("nw-interval")?.value.trim() === raw) delete $("nw-interval").dataset.touched;
-    nwErr(`已保存：心跳间隔 ${res.interval_sec} 秒`, false);
-    await renderNodeWatch({ preserveFeedback: true });
-  } catch (e) {
-    nwErr(String(e.message || e));
-  }
-});
-async function nwGenerateInvite(rotate) {
-  if (nwGenerateInvite.pending) return;
-  if (rotate && !confirm("轮换密钥会使使用旧密钥的节点配对失效，需要重新配对。确定轮换并生成新邀请？")) return;
-  nwGenerateInvite.pending = true;
-  ["nw-gen", "nw-gen-keep"].forEach((id) => { if ($(id)) $(id).disabled = true; });
-  nwErr("");
-  try {
-    const result = await api("/api/node-watch/invite/generate", { method: "POST", body: JSON.stringify({
-      node_id: $("nw-node-id")?.value.trim() || "", url: $("nw-url")?.value.trim() || "", rotate,
-    }) });
-    if (!result.ok) { nwErr(result.hint || result.error || "邀请未生成，请重试。"); return; }
-    $("nw-invite-box")?.classList.remove("hidden");
-    if ($("nw-invite")) $("nw-invite").value = result.invite || "";
-    if ($("nw-fp")) $("nw-fp").textContent = result.fp || "";
-    nwErr(rotate ? "新邀请已生成，请使用新指纹重新配对。" : "配对邀请已生成，请在有效期内完成配对。", false);
-    await renderNodeWatch({ preserveFeedback: true });
-  } catch (_) { nwErr("邀请暂时无法生成，请稍后重试。"); }
-  finally { nwGenerateInvite.pending = false; ["nw-gen", "nw-gen-keep"].forEach((id) => { if ($(id)) $(id).disabled = false; }); }
-}
-on("nw-gen", "click", () => nwGenerateInvite(true));
-on("nw-gen-keep", "click", () => nwGenerateInvite(false));
-
-on("nw-copy", "click", () => {
-  const t = $("nw-invite");
-  if (t) {
-    t.select();
-    try {
-      const copied = document.execCommand("copy");
-      nwErr(copied ? "已复制邀请串" : "复制未完成，请选中邀请串手动复制。", !copied);
-    } catch (e) {
-      nwErr("请手动复制");
-    }
-  }
-});
-on("nw-paste", "input", () => { $("nw-parse-box")?.classList.add("hidden"); if ($("nw-p-fp-in")) $("nw-p-fp-in").value = ""; });
-on("nw-parse", "click", async () => {
-  nwErr("");
-  try {
-    const invite = ($("nw-paste") && $("nw-paste").value) || "";
-    const res = await api("/api/node-watch/invite/parse", {
-      method: "POST",
-      body: JSON.stringify({ invite }),
-    });
-    if (($("nw-paste")?.value || "") !== invite) return;
-    if (!res.ok) {
-      nwErr(res.error || "parse_failed");
-      return;
-    }
-    $("nw-parse-box").classList.remove("hidden");
-    $("nw-p-url").textContent = res.url || "";
-    $("nw-p-node").textContent = res.node_id || "";
-    $("nw-p-fp").textContent = res.fp || "";
-    $("nw-p-fp-in").value = "";
-  } catch (e) {
-    nwErr(String(e.message || e));
-  }
-});
-on("nw-apply", "click", async () => {
-  nwErr("");
-  try {
-    const invite = ($("nw-paste") && $("nw-paste").value) || "";
-    const fp = ($("nw-p-fp-in") && $("nw-p-fp-in").value.trim()) || "";
-    const intervalRaw = ($("nw-interval") && $("nw-interval").value.trim()) || "";
-    if (!invite || $("nw-parse-box")?.classList.contains("hidden")) { nwErr("请先解析配对邀请。"); return; }
-    if (!fp || fp !== ($("nw-p-fp")?.textContent || "").trim()) { nwErr("指纹不匹配，请与接收端核对后手动输入。"); return; }
-    const body = { invite, fp };
-    if (intervalRaw) body.interval_sec = Number(intervalRaw);
-    const res = await api("/api/node-watch/invite/apply", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      nwErr(res.error || "apply_failed");
-      return;
-    }
-    nwErr("已保存并启用发送", false);
-    await renderNodeWatch({ preserveFeedback: true });
-  } catch (e) {
-    nwErr(String(e.message || e));
-  }
-});
 
 /* ---- init ---- */
 boot();

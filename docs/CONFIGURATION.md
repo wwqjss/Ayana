@@ -29,7 +29,6 @@ Web 保存的监控地址与账号组选择存于数据库 meta 表。后续请�
 | `admin_qq` | QQ 管理员账号（机器人命令权限） |
 | `admin_wecom_users` | 企业微信管理员 userid 列表 |
 | `required_checks` | 部署方要求存在的检查（见下文） |
-| `node_watch` | 节点守望心跳收发配置 |
 | `prometheus_config` | Prometheus 配置管理（本地目录或 SSH 资产） |
 
 ## 秘密项（secrets.json / AYANA_* 环境变量）

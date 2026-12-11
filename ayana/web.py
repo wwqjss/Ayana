@@ -98,7 +98,6 @@ class WebApp:
         host_monitor=None,
         aibot_manager=None,
         mlog=None,
-        nodewatch=None,
         alertmanager_webhook_path: str = "/hooks/alertmanager",
     ):
         self.db = db
@@ -114,7 +113,6 @@ class WebApp:
         self.host_monitor = host_monitor
         self.aibot_manager = aibot_manager
         self.mlog = mlog
-        self.nodewatch = nodewatch
         self.alertmanager_webhook_path = alertmanager_webhook_path or "/hooks/alertmanager"
 
     def build(self) -> web.Application:
@@ -182,13 +180,6 @@ class WebApp:
         app.router.add_post("/api/notify/channels/enabled", self.api_notify_channel_enabled)
         app.router.add_post("/api/notify/channels/test", self.api_notify_channel_test)
         app.router.add_get("/api/notify/outbox", self.api_notify_outbox)
-        app.router.add_post("/api/node-watch/heartbeat", self.api_node_watch_heartbeat)
-        app.router.add_get("/api/node-watch/status", self.api_node_watch_status)
-        app.router.add_post("/api/node-watch/send-test", self.api_node_watch_send_test)
-        app.router.add_post("/api/node-watch/invite/generate", self.api_node_watch_invite_generate)
-        app.router.add_post("/api/node-watch/invite/parse", self.api_node_watch_invite_parse)
-        app.router.add_post("/api/node-watch/invite/apply", self.api_node_watch_invite_apply)
-        app.router.add_post("/api/node-watch/settings", self.api_node_watch_settings)
         # 主机资源监控
         app.router.add_get("/api/monitor/hosts", self.api_monitor_hosts)
         app.router.add_get("/api/monitor/host/{asset_id}", self.api_monitor_host)
@@ -925,15 +916,8 @@ class WebApp:
             d["health_dot"] = view["health_dot"]
             d["business_summary"] = view["business_summary"]
             d["probe"] = {"state": view["health"].get("state", "unknown")}
+            d["metrics"] = metric.get("summary") or {}
             assets.append(d)
-        need = [i for i in open_inc if i.get("need_human")]
-        sources = {}
-        try:
-            targets = await self.prom.targets()
-            sources["prometheus_targets"] = len(targets)
-            sources["prometheus_unhealthy"] = sum(1 for t in targets if t.get("health") != "up")
-        except Exception as e:
-            sources["prometheus_error"] = str(e)[:200]
 
         # 系统健康度：唯一分数 + MAGI 分项拆解（真实数据）
         from .health import HOST_OBSERVED_STATES, system_health_ratio
@@ -972,17 +956,14 @@ class WebApp:
             host_items=host_items,
             alert_items=alert_items,
         )
-        quiet = not need and not open_inc
+        quiet = not open_inc
         data = {
             "ok": True,
             "version": self.version,
             "assets": assets,
             "open_incidents": open_inc,
-            "need_human": need,
-            "sources": sources,
             "health_ratio": health_ratio,
             "quiet": quiet,
-            "node_watch": self.nodewatch.overview_summary() if self.nodewatch else {"level": "off", "peers": []},
         }
         self._overview_cache = {"at": time.time(), "visible": visible, "data": data}
         return _json(data)
@@ -1071,8 +1052,8 @@ class WebApp:
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO assets(id, display_name, read_alias, write_alias, expected_host_id,"
-                " prom_asset, host, enabled, notes, created_at, updated_at)"
-                " VALUES(?,?,?,?,? ,?,?,1,?,?,?)",
+                " prom_asset, host, notes, created_at, updated_at)"
+                " VALUES(?,?,?,?,?, ?,?,?,?,?)",
                 (
                     p["id"], p["display_name"], read_alias, write_alias, "",
                     p["prom_asset"], p["host"], p["notes"], t, t,
@@ -1101,17 +1082,14 @@ class WebApp:
         display = str(body.get("display_name") or row["display_name"]).strip()
         notes = str(body.get("notes") or row["notes"]).strip()
         host = str(body.get("host") if "host" in body else row["host"] or "").strip()
-        enabled = row["enabled"]
-        if "enabled" in body:
-            enabled = 1 if body.get("enabled") else 0
         self.db.execute(
-            "UPDATE assets SET display_name=?, notes=?, host=?, enabled=?, updated_at=? WHERE id=?",
-            (display, notes, host, enabled, t, aid),
+            "UPDATE assets SET display_name=?, notes=?, host=?, updated_at=? WHERE id=?",
+            (display, notes, host, t, aid),
         )
         self.db.audit(
             "web_user", sess["username"], "asset_updated",
             asset_id=aid,
-            detail={"display_name": display, "enabled": enabled},
+            detail={"display_name": display},
             channel="web",
         )
         return _json({"ok": True, "asset_id": aid})
@@ -1123,13 +1101,32 @@ class WebApp:
         row = self.db.query_one("SELECT * FROM assets WHERE id=?", (aid,))
         if not row:
             return _json({"ok": False, "error": "not_found"}, 404)
-        # 有未关闭事件时拒绝删除
+        force = str(request.rel_url.query.get("force") or "").lower() in ("1", "true", "yes")
+        if not force:
+            try:
+                body = await request.json()
+                if isinstance(body, dict) and body.get("force"):
+                    force = True
+            except Exception:
+                pass
+        # 有未关闭事件时拒绝删除；force=1 先把这些事件人工关闭（closed≠recovered）再删
         busy = self.db.query_one(
             "SELECT COUNT(*) AS n FROM incidents WHERE asset_id=? AND status='open'",
             (aid,),
         )
-        if busy and busy["n"] > 0:
-            return _json({"ok": False, "error": "asset_busy", "open_incidents": int(busy["n"])}, 409)
+        open_n = int(busy["n"] if busy else 0)
+        if open_n > 0 and not force:
+            return _json({
+                "ok": False,
+                "error": "asset_busy",
+                "open_incidents": open_n,
+                "hint": f"该主机还有 {open_n} 个未关闭事件。可先关闭这些事件，或用强制删除（会一并关闭它们）。",
+            }, 409)
+        if open_n > 0:
+            for inc in self.db.query(
+                "SELECT id FROM incidents WHERE asset_id=? AND status='open'", (aid,)
+            ):
+                self.incidents.close_manual(inc["id"], "主机删除，一并关闭")
         with self.db.tx() as conn:
             conn.execute("DELETE FROM objects WHERE asset_id=?", (aid,))
             conn.execute("DELETE FROM assets WHERE id=?", (aid,))
@@ -1138,11 +1135,14 @@ class WebApp:
                 " VALUES(?,?,?,?,?,?,?)",
                 (
                     now(), "web_user", sess["username"], "asset_deleted", aid,
-                    __import__("json").dumps({"display_name": row["display_name"]}, ensure_ascii=False),
+                    __import__("json").dumps(
+                        {"display_name": row["display_name"], "force": force, "closed_open_incidents": open_n},
+                        ensure_ascii=False,
+                    ),
                     "web",
                 ),
             )
-        return _json({"ok": True})
+        return _json({"ok": True, "closed_incidents": open_n})
 
     async def api_asset_detail(self, request: web.Request) -> web.Response:
         sess = self._require_auth(request)
@@ -1210,7 +1210,6 @@ class WebApp:
         inc = self._incident_execution_view(inc)
         summary = self._incident_human_summary(inc, None)
         if inc.get("status") != "open":
-            summary["why_human"] = ""
             summary["suggestion"] = ("恢复证据已记录。" if inc["recovery"]["confirmed"]
                                      else "事件已关闭，未证实恢复。" if inc.get("status") == "closed"
                                      else "事件已解决，请核对恢复证据。")
@@ -1221,7 +1220,7 @@ class WebApp:
         })
 
     def _incident_human_summary(self, inc: dict, action: dict | None = None) -> dict:
-        from .fmt import ZH_EVENT, ZH_STAGE, ZH_STATUS, alert_name, readable_reason
+        from .fmt import ZH_EVENT, ZH_STAGE, ZH_STATUS, alert_name
 
         timeline = []
         # 默认优先保证最新事件可见（接口 desc 返回，此处取最新 8 条再正序展示）
@@ -1235,20 +1234,15 @@ class WebApp:
             })
 
         what = alert_name(inc.get("title", ""))
-        why_human = inc.get("need_human_reason", "")
-        zh_reason = readable_reason(why_human) if why_human else ""
 
         suggestion = ""
-        if inc.get("need_human"):
-            suggestion = "查看详情后决定下一步"
-        elif inc.get("status") == "open":
+        if inc.get("status") == "open":
             suggestion = "持续观察中，稍候刷新"
 
         return {
             "title": what,
             "status_zh": ZH_STATUS.get(inc.get("status"), inc.get("status")),
             "stage_zh": ZH_STAGE.get(inc.get("stage"), inc.get("stage")),
-            "why_human": zh_reason if inc.get("need_human") else "",
             "suggestion": suggestion,
             "timeline": timeline,
         }
@@ -1585,113 +1579,6 @@ class WebApp:
         failed = self.notifier.failed_summary() if self.notifier else []
         return _json({"ok": True, "outbox": rows, "failed": failed})
 
-    # ---- 节点守望 ----
-
-    async def api_node_watch_heartbeat(self, request: web.Request) -> web.Response:
-        """对端心跳入口：HMAC 自鉴权，不走管理员会话。"""
-        if not self.nodewatch:
-            return _json({"ok": False, "error": "disabled"}, 503)
-        try:
-            body = await request.json()
-        except Exception:
-            return _json({"ok": False, "error": "bad_json"}, 400)
-        if not isinstance(body, dict):
-            return _json({"ok": False, "error": "bad_json"}, 400)
-        res = self.nodewatch.handle_heartbeat(body)
-        return _json(res, 200 if res.get("ok") else 400)
-
-    async def api_node_watch_status(self, request: web.Request) -> web.Response:
-        self._require_admin(request)
-        if not self.nodewatch:
-            return _json({"ok": True, "enabled": False, "status": {}})
-        return _json({"ok": True, "enabled": True, "status": self.nodewatch.status()})
-
-    async def api_node_watch_send_test(self, request: web.Request) -> web.Response:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        if not self.nodewatch:
-            return _json({"ok": False, "error": "disabled"}, 503)
-        res = await self.nodewatch.send_once()
-        return _json(res)
-
-    def _nw(self):
-        if not self.nodewatch:
-            raise web.HTTPNotFound(text="nodewatch not configured")
-        return self.nodewatch
-
-    async def api_node_watch_invite_generate(self, request: web.Request) -> web.Response:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        nw = self._nw()
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            body = {}
-        node_id = str(body.get("node_id") or "").strip()
-        url = str(body.get("url") or "").strip()
-        if not url:
-            # 默认用当前请求推断接收地址
-            url = f"http://{request.host}/api/node-watch/heartbeat"
-        try:
-            ttl = float(body.get("ttl_sec") or 600)
-        except (TypeError, ValueError):
-            ttl = 600.0
-        rotate = bool(body.get("rotate", True))
-        res = nw.generate_invite(node_id=node_id, url=url, ttl_sec=ttl, rotate=rotate)
-        code = 200 if res.get("ok") else 400
-        return _json(res, code)
-
-    async def api_node_watch_invite_parse(self, request: web.Request) -> web.Response:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        nw = self._nw()
-        body = await request.json()
-        res = nw.parse_invite_text(str((body or {}).get("invite") or ""))
-        return _json(res, 200 if res.get("ok") else 400)
-
-    async def api_node_watch_invite_apply(self, request: web.Request) -> web.Response:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        nw = self._nw()
-        body = await request.json()
-        if not isinstance(body, dict):
-            return _json({"ok": False, "error": "bad_json"}, 400)
-        interval_raw = body.get("interval_sec")
-        interval_sec = None
-        if interval_raw is not None and str(interval_raw).strip() != "":
-            try:
-                interval_sec = float(interval_raw)
-            except (TypeError, ValueError):
-                return _json({"ok": False, "error": "bad_interval_sec"}, 400)
-        res = nw.apply_invite(
-            str(body.get("invite") or ""),
-            expected_fp=str(body.get("fp") or ""),
-            interval_sec=interval_sec,
-        )
-        return _json(res, 200 if res.get("ok") else 400)
-
-    async def api_node_watch_settings(self, request: web.Request) -> web.Response:
-        sess = self._require_admin(request)
-        self._check_csrf(request, sess)
-        nw = self._nw()
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            return _json({"ok": False, "error": "bad_json"}, 400)
-        kwargs: dict = {}
-        if "interval_sec" in body and body.get("interval_sec") is not None:
-            try:
-                kwargs["interval_sec"] = float(body.get("interval_sec"))
-            except (TypeError, ValueError):
-                return _json({"ok": False, "error": "bad_interval_sec"}, 400)
-        if "timeout_sec" in body and body.get("timeout_sec") is not None:
-            try:
-                kwargs["timeout_sec"] = float(body.get("timeout_sec"))
-            except (TypeError, ValueError):
-                return _json({"ok": False, "error": "bad_timeout_sec"}, 400)
-        if "public_base_url" in body:
-            kwargs["public_base_url"] = body.get("public_base_url") or ""
-        res = nw.update_settings(**kwargs)
-        return _json(res, 200 if res.get("ok") else 400)
-
     # ---- 主机资源监控 ----
 
     def _monitor(self):
@@ -1753,7 +1640,7 @@ class WebApp:
         from .business import host_health_view
 
         rows = self.db.query(
-            "SELECT id, display_name, prom_asset, enabled FROM assets ORDER BY id ASC"
+            "SELECT id, display_name, prom_asset FROM assets ORDER BY id ASC"
         )
         visible = self._visible_asset_ids(sess)
         assets = [dict(r) for r in rows if r["id"] in visible]

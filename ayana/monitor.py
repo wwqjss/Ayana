@@ -157,6 +157,15 @@ class HostMonitor:
         sel = self._asset_sel(asset_id)
         return f'up{{{sel},job=~"node.*"}} or up{{{sel},job_type=~"node_exporter|vmware_exporter"}}'
 
+    def _uptime_expr(self, asset_id: str) -> str:
+        sel = self._asset_sel(asset_id)
+        return f"time() - node_boot_time_seconds{{{sel}}}"
+
+    def _heartbeat_expr(self, asset_id: str) -> str:
+        """最近一次原始采样时间：exporter 停摆后样本变陈旧，可作心跳龄。"""
+        sel = self._asset_sel(asset_id)
+        return f"timestamp(node_boot_time_seconds{{{sel}}})"
+
     async def _query_instant(self, expr: str) -> list[dict]:
         data = await self.prom.query(expr)
         return list(data.get("result") or [])
@@ -252,7 +261,16 @@ class HostMonitor:
             disk = await self._query_instant(exprs["disk"])
             load = await self._query_instant(exprs["load1"])
             load5 = await self._query_instant(exprs["load5"])
+            load15 = await self._query_instant(exprs["load15"])
             up = await self._query_instant(self._exporter_up_expr(asset_id))
+            try:
+                uptime = await self._query_instant(self._uptime_expr(asset_id))
+            except PromError:
+                uptime = []
+            try:
+                heartbeat = await self._query_instant(self._heartbeat_expr(asset_id))
+            except PromError:
+                heartbeat = []
         except PromError as e:
             msg = str(e)[:200]
             low = msg.lower()
@@ -297,7 +315,10 @@ class HostMonitor:
             "disk": blk("disk", disk, "%", "磁盘使用率(最大)"),
             "load1": blk("load1", load, "", "负载 1m", thresh_key=None),
             "load5": blk("load5", load5, "", "负载 5m", thresh_key=None),
+            "load15": blk("load15", load15, "", "负载 15m", thresh_key=None),
         }
+        result["uptime"] = _agg_max(uptime)
+        result["heartbeat_at"] = _agg_max(heartbeat)
         # node exporter 是否在采
         up_val = _agg_max(up)
         result["exporter_up"] = up_val
@@ -513,7 +534,25 @@ class HostMonitor:
             overview = await self.host_overview(prom_asset)
             item["state"] = overview["state"]
             item["error"] = overview.get("error") or ""
-            item["summary"] = {"cpu": (overview.get("metrics", {}).get("cpu") or {}).get("value"),
-                               "up": overview.get("exporter_up")}
+            m = overview.get("metrics", {})
+
+            def _v(key):
+                return (m.get(key) or {}).get("value")
+
+            def _st(key):
+                return (m.get(key) or {}).get("state") or ""
+
+            item["summary"] = {
+                "cpu": _v("cpu"),
+                "memory": _v("memory"),
+                "disk": _v("disk"),
+                "load1": _v("load1"),
+                "load5": _v("load5"),
+                "load15": _v("load15"),
+                "uptime": overview.get("uptime"),
+                "heartbeat_at": overview.get("heartbeat_at"),
+                "up": overview.get("exporter_up"),
+                "states": {"cpu": _st("cpu"), "memory": _st("memory"), "disk": _st("disk")},
+            }
             out.append(item)
         return out

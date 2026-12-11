@@ -49,7 +49,10 @@ class IncidentService:
             return ""
         if ep["incident_id"]:
             return ep["incident_id"]
+        # 只对登记在册的主机产生事件：未登记/已删除资产的告警不进事件、不通知（删除即真删）。
         asset_id = ep["asset_id"] or ""
+        if asset_id and not self.db.query_one("SELECT 1 FROM assets WHERE id=?", (asset_id,)):
+            return ""
         object_id = ep["object_id"] or ""
         alertname = ep["alertname"] or ""
         # P1-03：可解释关联 —— asset + canonical object + problem family
@@ -115,7 +118,7 @@ class IncidentService:
                     "UPDATE incidents SET status='open', resolved_at=NULL, updated_at=?,"
                     " stage='pending', generation=generation+1, outcome='',"
                     " resolution_basis='', closed_at=NULL, close_reason='',"
-                    " severity=?, need_human=0, need_human_reason=''"
+                    " severity=?"
                     " WHERE id=?",
                     (now(), new_sev, inc_id),
                 )
@@ -162,10 +165,10 @@ class IncidentService:
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO incidents(id, title, asset_id, object_id, severity, status, stage,"
-                " need_human, summary, generation, outcome, created_at, updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " summary, generation, outcome, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (inc_id, title, asset_id, object_id, severity, "open", "pending",
-                 0, "", 1, "", now(), now()),
+                 "", 1, "", now(), now()),
             )
             conn.execute(
                 "UPDATE alert_episodes SET incident_id=? WHERE id=?", (inc_id, episode_id)
@@ -303,7 +306,7 @@ class IncidentService:
             conn.execute(
                 "UPDATE incidents SET status='resolved', stage='done', outcome='recovered',"
                 " resolution_basis='target_recovered', resolved_at=?, updated_at=?,"
-                " need_human=0, need_human_reason='', close_reason='目标已恢复'"
+                " close_reason='目标已恢复'"
                 " WHERE id=?",
                 (t, t, inc_id),
             )
@@ -350,33 +353,6 @@ class IncidentService:
             )
         return {"ok": True, "outcome": "closed_unverified"}
 
-    def set_need_human(self, inc_id: str, reason: str) -> None:
-        # 兼容旧字段，同时保存并行义务；一次新的等待批准不能覆盖别的人工任务。
-        with self.db.tx() as conn:
-            row = conn.execute(
-                "SELECT status, need_human, need_human_reason FROM incidents WHERE id=?", (inc_id,)
-            ).fetchone()
-            if not row or row["status"] != "open":
-                return
-            reasons = [s for s in (row["need_human_reason"] or "").splitlines() if s]
-            if row["need_human"] and not reasons:
-                reasons.append("manual_review")
-            if reason and reason not in reasons:
-                reasons.append(reason)
-            conn.execute(
-                "UPDATE incidents SET need_human=1, need_human_reason=?, stage='need_human', updated_at=? WHERE id=?",
-                ("\n".join(reasons), now(), inc_id),
-            )
-        self.db.event("need_human", reason, incident_id=inc_id)
-
-    need_human = set_need_human
-
-    def clear_need_human(self, inc_id: str) -> None:
-        self.db.execute(
-            "UPDATE incidents SET need_human=0, need_human_reason='', updated_at=? WHERE id=?",
-            (now(), inc_id),
-        )
-
     def source_block_reason(self, inc_id: str) -> str:
         """自动恢复的来源闸；无告警来源的人工事件仍可由其他契约约束。"""
         row = self.db.query_one(
@@ -392,17 +368,14 @@ class IncidentService:
         return f"unhealthy_source:{row['id']}:{row['source_health']}"
 
     def has_blocking_obligations(self, inc_id: str, *, include_proposed: bool = False) -> bool:
-        """自动恢复阻塞判定：firing episodes 或 need_human 视为阻塞。"""
+        """自动恢复阻塞判定：存在 firing episodes 视为阻塞。"""
         if not inc_id:
             return False
         row = self.db.query_one(
             "SELECT COUNT(*) AS n FROM alert_episodes WHERE incident_id=? AND status='firing'",
             (inc_id,),
         )
-        if row and int(row["n"] or 0) > 0:
-            return True
-        inc = self.db.query_one("SELECT need_human FROM incidents WHERE id=?", (inc_id,))
-        return bool(inc and inc["need_human"])
+        return bool(row and int(row["n"] or 0) > 0)
 
     def set_stage(self, inc_id: str, stage: str, note: str = "") -> None:
         self.db.execute(
@@ -433,7 +406,6 @@ class IncidentService:
         )
         n_firing = int(firing["n"] if firing else 0)
 
-        need = bool(inc.get("need_human"))
         already = inc.get("status")
 
         # closed 不会被后续观测改成 recovered
@@ -449,8 +421,6 @@ class IncidentService:
         blocked: list[str] = []
         if n_firing > 0:
             blocked.append(f"firing:{n_firing}")
-        if need:
-            blocked.append("need_human")
 
         # outcome 判定（不自动 recovered，除非满足全部条件）
         outcome = ""
@@ -465,10 +435,7 @@ class IncidentService:
             return self.reconcile(inc_id, resolution_basis="target_recovered")
         elif already == "open":
             outcome = "unrecovered" if n_firing else "unknown"
-            if need:
-                stage = "need_human"
-            else:
-                stage = "watching"
+            stage = "watching"
         elif already == "resolved":
             # 已 resolved 但出现新阻塞/复发 → reopen handled by caller bumping generation
             outcome = inc.get("outcome") or "recovered"

@@ -98,20 +98,6 @@ class App:
         self.channel_store.set_aibot_manager(self.aibot_manager)
         self.mlog = MessageLog(self.db)
         self.channel_store.set_mlog(self.mlog)
-        # 节点守望：心跳收发 + 失联检测（默认关闭，配置后启用）
-        try:
-            from .nodewatch import NodeWatchService
-
-            self.nodewatch = NodeWatchService(
-                self.db,
-                config=cfg.get("node_watch") or {},
-                notifier=self.notifier,
-                channel_store=self.channel_store,
-                config_path=str(Path(cfg.get("base_dir") or ".") / "config.json"),
-            )
-        except Exception as e:
-            log.warning("nodewatch disabled: %s", e)
-            self.nodewatch = None
         self.wecom_bot = WeComBot(
             self.db,
             self.incidents,
@@ -135,7 +121,6 @@ class App:
             host_monitor=self.host_monitor,
             aibot_manager=self.aibot_manager,
             mlog=self.mlog,
-            nodewatch=getattr(self, "nodewatch", None),
             alertmanager_webhook_path=cfg.get("alertmanager_webhook_path") or "/hooks/alertmanager",
         )
         self._stop = asyncio.Event()
@@ -231,17 +216,6 @@ class App:
         # 全新安装不预置任何通知渠道；由用户主动添加。
         self._bg_tasks.append(asyncio.create_task(self._bg_aibot()))
 
-        if getattr(self, "nodewatch", None):
-            try:
-                self.nodewatch.start()
-                log.info(
-                    "node-watch started send=%s recv=%s",
-                    self.nodewatch.enabled_send(),
-                    self.nodewatch.enabled_recv(),
-                )
-            except Exception:
-                log.exception("node-watch start failed")
-
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -250,11 +224,6 @@ class App:
                 pass
         await self._stop.wait()
         log.info("shutting down")
-        if getattr(self, "nodewatch", None):
-            try:
-                await self.nodewatch.stop()
-            except Exception:
-                pass
         for t in self._bg_tasks:
             t.cancel()
         await asyncio.gather(*(task for task in self._bg_tasks if isinstance(task, asyncio.Future)), return_exceptions=True)

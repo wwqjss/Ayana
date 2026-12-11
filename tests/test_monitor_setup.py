@@ -19,8 +19,8 @@ from ayana.web import SESSION_COOKIE, WebApp
 
 def insert_asset(db, asset_id="host-a"):
     db.execute(
-        "INSERT INTO assets(id,display_name,read_alias,write_alias,prom_asset,host,enabled,created_at,updated_at)"
-        f" VALUES('{asset_id}','Host {asset_id}','{asset_id}','{asset_id}-exec','{asset_id}','',1,?,?)",
+        "INSERT INTO assets(id,display_name,read_alias,write_alias,prom_asset,host,created_at,updated_at)"
+        f" VALUES('{asset_id}','Host {asset_id}','{asset_id}','{asset_id}-exec','{asset_id}','',?,?)",
         (now(), now()),
     )
 

@@ -1,4 +1,4 @@
-﻿"""Real business observations remain visible independently of Node metrics."""
+"""Real business observations remain visible independently of Node metrics."""
 from __future__ import annotations
 
 import copy
@@ -229,7 +229,7 @@ class BusinessAPITest(unittest.IsolatedAsyncioTestCase):
         apply_required_checks({})
         self.addCleanup(lambda: apply_required_checks({}))
         for identifier in ("control", "asset-a", "asset-b", "private"):
-            self.db.execute("INSERT INTO assets(id,display_name,prom_asset,read_alias,write_alias,enabled,created_at,updated_at) VALUES(?,?,?,?,?,1,1,1)",
+            self.db.execute("INSERT INTO assets(id,display_name,prom_asset,read_alias,write_alias,created_at,updated_at) VALUES(?,?,?,?,?,1,1)",
                             (identifier, identifier.upper(), identifier, identifier, identifier + "-exec"))
         self.policy = Mock()
         self.policy.check.return_value = {"allowed": True}

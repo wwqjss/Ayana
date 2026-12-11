@@ -17,7 +17,6 @@ ZH_STAGE = {
     "pending": "待调查",
     "watching": "观察中",
     "done": "完成",
-    "need_human": "需人工",
 }
 ZH_STATE = {
     "proposed": "已提案", "approved": "已批准", "dispatched": "已派发",
@@ -49,7 +48,6 @@ ZH_EVENT = {
     "check_failed": "检查失败",
     "check_recovered": "检查恢复",
     "incident_refired": "告警复发",
-    "need_human": "需要人工",
     "stage_changed": "阶段变化",
     "recovery_claim_awaiting_evidence": "等待恢复证据",
 }
@@ -102,20 +100,3 @@ def fmt_incident_resolved(inc: dict) -> str:
     return (f"已恢复 · {target}\n"
             + (f"结果：{recovery}" if recovery else f"结果：此前异常已解除\n原告警：{problem}")
             + f"\n恢复时间：{_t(ended)}" + duration)
-
-
-def readable_reason(reason: str) -> str:
-    """通知只显示可读原因，完整判据保留在事件与审计。"""
-    reasons = {
-        "fresh_failed_probe": "等待最新的失败探测结果",
-        "control_plane_object": "控制面服务需要人工处理",
-        "verify_failed": "恢复验证未通过，请查看事件详情",
-        "unsupported_verification_profile": "该对象尚未配置恢复验证",
-        "recovery_evidence_timeout": "恢复证据缺失超时，需人工确认恢复状态",
-    }
-    for key, value in reasons.items():
-        if key in reason:
-            return value
-    if re.search(r"[㐀-鿿]", reason) and not re.search(r"(?:act|inc|rb)_[A-Za-z0-9_-]+", reason):
-        return reason
-    return "请查看事件详情"

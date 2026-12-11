@@ -146,9 +146,8 @@ class WeComBot:
             return "当前没有正在告警的事务"
         lines = ["正在告警的事务:"]
         for r in rows:
-            flag = "需人工 " if r.get("need_human") else ""
             lines.append(
-                f"{flag}{r['id']} [{_zstage(r['stage'])}/{_zstatus(r['status'])}] {str(r.get('title') or '')[:50]}"
+                f"{r['id']} [{_zstage(r['stage'])}/{_zstatus(r['status'])}] {str(r.get('title') or '')[:50]}"
             )
         return "\n".join(lines)
 

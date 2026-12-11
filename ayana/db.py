@@ -84,7 +84,6 @@ CREATE TABLE IF NOT EXISTS assets (
   host_id_verified_at REAL,
   prom_asset TEXT NOT NULL DEFAULT '',
   host TEXT NOT NULL DEFAULT '',
-  enabled INTEGER NOT NULL DEFAULT 1,
   notes TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
@@ -161,8 +160,6 @@ CREATE TABLE IF NOT EXISTS incidents (
   severity TEXT NOT NULL DEFAULT 'warning',
   status TEXT NOT NULL DEFAULT 'open', -- open|resolved|closed
   stage TEXT NOT NULL DEFAULT 'pending', -- pending|watching|done
-  need_human INTEGER NOT NULL DEFAULT 0,
-  need_human_reason TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL DEFAULT '',
   generation INTEGER NOT NULL DEFAULT 1,
   outcome TEXT NOT NULL DEFAULT '', -- recovered|unrecovered|unknown|closed_unverified|''
@@ -244,24 +241,6 @@ CREATE TABLE IF NOT EXISTS message_log (
   reply_log_id TEXT NOT NULL DEFAULT '',
   detail_json TEXT NOT NULL DEFAULT '{}',
   outbox_id TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS node_watch_peers (
-  node_id TEXT PRIMARY KEY,
-  last_seq INTEGER NOT NULL DEFAULT 0,
-  last_ts REAL NOT NULL DEFAULT 0,
-  last_seen_at REAL,
-  last_payload TEXT NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL DEFAULT 'unknown',
-  incident_open INTEGER NOT NULL DEFAULT 0,
-  last_alert_at REAL,
-  created_at REAL NOT NULL,
-  updated_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS node_watch_nonces (
-  nonce TEXT PRIMARY KEY,
-  seen_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ext_transactions (

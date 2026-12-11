@@ -8,22 +8,5 @@
   "alertmanager_url": "http://127.0.0.1:9093",
   "alertmanager_webhook_path": "/hooks/alertmanager",
   "admin_wecom_users": [],
-  "required_checks": {},
-  "node_watch": {
-    "send": {
-      "enabled": false,
-      "node_id": "",
-      "target_url": "",
-      "shared_secret": "",
-      "interval_sec": 60
-    },
-    "recv": {
-      "enabled": false,
-      "shared_secret": "",
-      "allowed_nodes": [],
-      "timeout_sec": 180,
-      "probes": [],
-      "alert_channel_id": ""
-    }
-  }
+  "required_checks": {}
 }
